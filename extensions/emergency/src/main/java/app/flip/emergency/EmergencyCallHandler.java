@@ -34,7 +34,6 @@ import java.util.Map;
  */
 public final class EmergencyCallHandler {
     private static final String TAG = "MorpheEmergencyCall";
-    private static final String META_TEST_NUMBER = "app.flip.emergency.TEST_NUMBER";
     private static final String ORIGINAL_VOICE_PACKAGE = "com.google.android.apps.googlevoice";
     private static final long REENTRANCY_WINDOW_MS = 4_000L;
     private static final long SHIZUKU_CMD_TIMEOUT_MS = 3_500L;
@@ -50,8 +49,6 @@ public final class EmergencyCallHandler {
     };
 
     private static volatile Context appContext;
-    private static volatile boolean testNumberLoaded;
-    private static volatile String configuredTestNumber = "";
 
     private static final Object LOOP_LOCK = new Object();
     private static String lastAttemptNumber;
@@ -101,6 +98,12 @@ public final class EmergencyCallHandler {
             Context ctx = context != null ? context : appContext;
             String number = extractTelNumber(intent);
             if (ctx != null && number != null && !number.isEmpty()) {
+                if (!PatchSettings.isEmergencyEnabled(ctx)) {
+                    Log.w(TAG, "Emergency override disabled in Patch settings; opening stock dialer safely");
+                    PatchSettings.recordEmergencyStatus(ctx, "Override disabled — opened stock dialer");
+                    tryTier4StockDialer(ctx, number);
+                    return;
+                }
                 Log.w(TAG, "Intercepted Google Voice emergency dial handoff");
                 placeEmergencyCall(ctx, number, "VoiceEmergencyHook");
                 return;
@@ -120,9 +123,11 @@ public final class EmergencyCallHandler {
     // region Number classification.
 
     public static boolean isEmergencyOrTest(Context context, String rawNumber) {
+        Context ctx = context != null ? context : appContext;
+        if (!PatchSettings.isEmergencyEnabled(ctx)) return false;
         String cleaned = cleanDialString(rawNumber);
         if (cleaned.isEmpty()) return false;
-        return isRealEmergencyNumber(context, cleaned) || isCustomTestNumber(context, cleaned);
+        return isRealEmergencyNumber(ctx, cleaned) || isCustomTestNumber(ctx, cleaned);
     }
 
     public static boolean isRealEmergencyNumber(Context context, String rawNumber) {
@@ -194,27 +199,9 @@ public final class EmergencyCallHandler {
     }
 
     private static String getConfiguredTestNumber(Context context) {
-        if (testNumberLoaded) return configuredTestNumber;
         Context ctx = context != null ? context : appContext;
         if (ctx == null) return "";
-        try {
-            ApplicationInfo ai = ctx.getPackageManager().getApplicationInfo(
-                    ctx.getPackageName(), PackageManager.GET_META_DATA);
-            if (ai != null && ai.metaData != null && ai.metaData.containsKey(META_TEST_NUMBER)) {
-                String raw = ai.metaData.getString(META_TEST_NUMBER);
-                if (raw != null) {
-                    String s = raw.trim();
-                    if (s.toLowerCase(Locale.US).startsWith("tel:")) {
-                        s = s.substring(4);
-                    }
-                    configuredTestNumber = cleanDialString(s);
-                }
-            }
-        } catch (Throwable t) {
-            Log.w(TAG, "Failed reading test emergency number metadata: " + t.getMessage());
-        }
-        testNumberLoaded = true;
-        return configuredTestNumber;
+        return PatchSettings.getEffectiveTestNumber(ctx);
     }
 
     static String extractTelNumber(Intent intent) {
@@ -265,6 +252,7 @@ public final class EmergencyCallHandler {
         }
 
         final boolean isRealEmergency = isRealEmergencyNumber(app, number);
+        final String modeTag = isRealEmergency ? "" : " (test)";
         final int startTier = resolveStartingTier(number);
         if (startTier > 4) {
             Log.e(TAG, "Re-entrancy guard halted after Tier 4 from " + source);
@@ -276,8 +264,11 @@ public final class EmergencyCallHandler {
 
         if (startTier <= 1) {
             recordAttempt(number, 1);
-            if (tryTier1PlaceCall(app, number)) {
+            if (!PatchSettings.isEmergencyTier1Enabled(app)) {
+                Log.w(TAG, "Tier 1 skipped: disabled in Patch settings");
+            } else if (tryTier1PlaceCall(app, number)) {
                 Log.w(TAG, "Tier 1 (TelecomManager.placeCall) accepted call");
+                PatchSettings.recordEmergencyStatus(app, "Tier 1 (TelecomManager.placeCall) accepted" + modeTag);
                 return;
             }
         }
@@ -344,11 +335,16 @@ public final class EmergencyCallHandler {
     }
 
     private static void runFallbacks(Context context, String number, boolean isRealEmergency, int startTier) {
+        final String modeTag = isRealEmergency ? "" : " (test)";
+
         // Tier 2: Shizuku CALL_PRIVILEGED / CALL_EMERGENCY.
         if (startTier <= 2) {
             recordAttempt(number, 2);
-            if (tryTier2ShizukuPrivilegedCall(context, number, isRealEmergency)) {
+            if (!PatchSettings.isEmergencyTier2Enabled(context)) {
+                Log.w(TAG, "Tier 2 skipped: disabled in Patch settings");
+            } else if (tryTier2ShizukuPrivilegedCall(context, number, isRealEmergency)) {
                 Log.w(TAG, "Tier 2 (Shizuku CALL_PRIVILEGED) succeeded");
+                PatchSettings.recordEmergencyStatus(context, "Tier 2 (Shizuku CALL_PRIVILEGED) succeeded" + modeTag);
                 return;
             }
         }
@@ -356,16 +352,22 @@ public final class EmergencyCallHandler {
         // Tier 3: Shizuku 5x power-button Emergency SOS (strictly guarded!).
         if (startTier <= 3) {
             recordAttempt(number, 3);
-            if (tryTier3ShizukuPowerSos(context, isRealEmergency)) {
+            if (!PatchSettings.isEmergencyTier3Enabled(context)) {
+                Log.w(TAG, "Tier 3 skipped: disabled in Patch settings");
+            } else if (tryTier3ShizukuPowerSos(context, isRealEmergency)) {
                 Log.w(TAG, "Tier 3 (Shizuku 5x power SOS) triggered");
+                PatchSettings.recordEmergencyStatus(context, "Tier 3 (Shizuku 5x power SOS) triggered");
                 return;
             }
         }
 
         // Tier 4: Preloaded stock system Phone / Emergency dialer (always available without Shizuku).
         recordAttempt(number, 4);
-        if (!tryTier4StockDialer(context, number)) {
+        if (tryTier4StockDialer(context, number)) {
+            PatchSettings.recordEmergencyStatus(context, "Tier 4 (Stock system dialer) launched" + modeTag);
+        } else {
             Log.e(TAG, "All 4 emergency call tiers failed");
+            PatchSettings.recordEmergencyStatus(context, "All enabled emergency tiers failed" + modeTag);
         }
     }
 

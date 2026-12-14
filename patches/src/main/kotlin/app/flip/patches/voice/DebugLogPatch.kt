@@ -3,6 +3,7 @@ package app.flip.patches.voice
 import app.flip.patches.voice.Constants.COMPATIBILITY_GOOGLE_VOICE
 import app.morphe.patcher.Fingerprint
 import app.morphe.patcher.extensions.InstructionExtensions.addInstruction
+import app.morphe.patcher.patch.booleanOption
 import app.morphe.patcher.patch.patch
 import app.morphe.patcher.patch.resourceXml
 import com.android.tools.smali.dexlib2.AccessFlags
@@ -20,9 +21,9 @@ internal object FirebaseMessagingHandleIntentFingerprint : Fingerprint(
 @Suppress("unused")
 val debugLogPatch = patch(
     name = "Debug log",
-    description = "Saves the app's own log to Downloads/morphe-voice-logcat-<time>.txt each time the app starts, " +
-        "including every push message it receives. For troubleshooting only.",
-    default = false,
+    description = "Adds live-toggleable logcat & push capture to Downloads/morphe-voice-logcat-<time>.txt " +
+        "for troubleshooting. Starts OFF by default (writes nothing) and can be turned on/off anytime inside Patch settings.",
+    default = true,
 ) {
     compatibleWith(COMPATIBILITY_GOOGLE_VOICE)
 
@@ -30,7 +31,17 @@ val debugLogPatch = patch(
 
     extendWith("extensions/voicelog.mpe")
 
+    val startEnabledOption = booleanOption(
+        key = "startEnabled",
+        default = false,
+        title = "Start enabled on first launch",
+        description = "Capture logs immediately on first launch. Leave off to toggle Debug log on/off live from Patch settings.",
+        required = false,
+    )
+
     execute {
+        val startEnabled = startEnabledOption.value ?: false
+
         FirebaseMessagingHandleIntentFingerprint.method.apply {
             // The Intent parameter is the last register (p0 = this, p1 = intent).
             val intentRegister = implementation!!.registerCount - 1
@@ -43,7 +54,12 @@ val debugLogPatch = patch(
 
         resourceXml("AndroidManifest.xml").use { manifest ->
             val packageName = manifest.root.attribute("package")!!
-            manifest.elements("application").first().appendChild("provider") {
+            val application = manifest.elements("application").first()
+            application.appendChild("meta-data") {
+                setAttribute("android:name", "app.flip.voicelog.START_ENABLED")
+                setAttribute("android:value", startEnabled.toString())
+            }
+            application.appendChild("provider") {
                 setAttribute("android:name", "app.flip.voicelog.VoiceLog")
                 setAttribute("android:authorities", "$packageName.voicelog")
                 setAttribute("android:exported", "false")

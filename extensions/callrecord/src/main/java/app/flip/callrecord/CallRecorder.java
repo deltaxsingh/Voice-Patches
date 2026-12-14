@@ -4,6 +4,7 @@ import android.content.ContentProvider;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.media.AudioFormat;
 import android.media.AudioRecord;
@@ -36,6 +37,8 @@ import java.util.Locale;
  */
 public class CallRecorder extends ContentProvider {
     private static final String TAG = "MorpheCallRecorder";
+    private static final String PATCH_PREFS = "morphe_patch_settings";
+    private static final String KEY_CALLRECORD_ENABLED = "callrecord_enabled";
     private static final int RATE = 48000;
     private static final int RING = RATE * 10;
     /** A side that sent nothing for this long is treated as silent so the other side keeps flowing. */
@@ -44,6 +47,14 @@ public class CallRecorder extends ContentProvider {
     private static final long END_MS = 2500;
 
     private static volatile Context appContext;
+    private static volatile boolean recordingEnabled = true;
+    private static SharedPreferences patchPrefsRef;
+    private static final SharedPreferences.OnSharedPreferenceChangeListener PATCH_PREF_LISTENER =
+            (prefs, key) -> {
+                if (key == null || KEY_CALLRECORD_ENABLED.equals(key)) {
+                    recordingEnabled = prefs.getBoolean(KEY_CALLRECORD_ENABLED, true);
+                }
+            };
 
     // Connection info from VoipConnectionService.
     private static volatile Connection lastConnection;
@@ -56,7 +67,16 @@ public class CallRecorder extends ContentProvider {
     @Override
     public boolean onCreate() {
         Context c = getContext();
-        if (c != null) appContext = c.getApplicationContext() != null ? c.getApplicationContext() : c;
+        if (c != null) {
+            appContext = c.getApplicationContext() != null ? c.getApplicationContext() : c;
+            try {
+                SharedPreferences p = appContext.getSharedPreferences(PATCH_PREFS, Context.MODE_PRIVATE);
+                patchPrefsRef = p;
+                recordingEnabled = p.getBoolean(KEY_CALLRECORD_ENABLED, true);
+                p.registerOnSharedPreferenceChangeListener(PATCH_PREF_LISTENER);
+            } catch (Throwable ignored) {
+            }
+        }
         return true;
     }
 
@@ -105,7 +125,7 @@ public class CallRecorder extends ContentProvider {
     // endregion
 
     private static void feed(int side, ByteBuffer buffer, int position, int bytes, int rate, int channels, int format) {
-        if (appContext == null || bytes <= 0 || rate <= 0 || channels <= 0) return;
+        if (!recordingEnabled || appContext == null || bytes <= 0 || rate <= 0 || channels <= 0) return;
         short[] mono = toMono(buffer, position, bytes, channels, format);
         if (mono == null) return;
         Session s;

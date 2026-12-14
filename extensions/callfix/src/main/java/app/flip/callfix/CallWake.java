@@ -33,15 +33,25 @@ import java.util.concurrent.TimeUnit;
  */
 public class CallWake extends ContentProvider {
     private static final String TAG = "MorpheCallWake";
+    private static final String PATCH_PREFS = "morphe_patch_settings";
+    private static final String KEY_CALLWAKE_ENABLED = "callwake_enabled";
     private static final long OVERLAY_MS = 20_000;
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static View overlay;
+
+    private static boolean isEnabled(Context context) {
+        if (context == null) return true;
+        Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        return app.getSharedPreferences(PATCH_PREFS, Context.MODE_PRIVATE)
+                .getBoolean(KEY_CALLWAKE_ENABLED, true);
+    }
 
     // region Push hook.
 
     /** Called at the start of FirebaseMessagingService's intent handler (worker thread). */
     public static void onPush(Context context, Intent intent) {
         try {
+            if (!isEnabled(context)) return;
             if (!isIncomingCall(intent)) return;
             if (Build.VERSION.SDK_INT >= 23 && !Settings.canDrawOverlays(context)) {
                 Log.w(TAG, "Incoming call push, but 'Appear on top' is not allowed; the call may not ring");
@@ -128,7 +138,9 @@ public class CallWake extends ContentProvider {
 
             @Override
             public void onActivityResumed(Activity activity) {
-                if (asked || Build.VERSION.SDK_INT < 23 || Settings.canDrawOverlays(activity)) return;
+                if (activity == null || asked || Build.VERSION.SDK_INT < 23) return;
+                if (!isEnabled(activity) || Settings.canDrawOverlays(activity)) return;
+                if ("app.flip.emergency.PatchSettingsActivity".equals(activity.getClass().getName())) return;
                 SharedPreferences prefs = activity.getSharedPreferences("morphe_callfix", Context.MODE_PRIVATE);
                 long lastAsked = prefs.getLong("asked", 0);
                 if (System.currentTimeMillis() - lastAsked < 24L * 60 * 60 * 1000) return;

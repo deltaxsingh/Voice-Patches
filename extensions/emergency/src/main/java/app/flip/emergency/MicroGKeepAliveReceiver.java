@@ -20,6 +20,10 @@ public class MicroGKeepAliveReceiver extends BroadcastReceiver {
                 || Intent.ACTION_MY_PACKAGE_REPLACED.equals(action);
 
         MicroGKeepAlive.init(app);
+        if (!PatchSettings.isKeepAliveEnabled(app)) {
+            MicroGKeepAlive.cancelScheduledTick(app);
+            return;
+        }
         MicroGKeepAlive.scheduleNextTick(app);
 
         final PendingResult pendingResult = goAsync();

@@ -9,7 +9,6 @@ import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
-import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ProviderInfo;
 import android.database.Cursor;
@@ -57,6 +56,7 @@ public class ShizukuBinderProvider extends ContentProvider {
         Context ctx = getContext();
         if (ctx != null) {
             EmergencyCallHandler.init(ctx);
+            PatchSettings.registerLauncherShortcut(ctx);
             Application app = ctx instanceof Application
                     ? (Application) ctx
                     : (ctx.getApplicationContext() instanceof Application
@@ -103,7 +103,9 @@ public class ShizukuBinderProvider extends ContentProvider {
 
             @Override
             public void onActivityResumed(Activity activity) {
-                if (activity == null || isExcludedActivity(activity)) return;
+                if (activity == null) return;
+                PatchSettings.attachSettingsEntryIfNeeded(activity);
+                if (isExcludedActivity(activity)) return;
                 // Delay briefly so Shizuku's sendBinder handshake has time to arrive on cold start
                 // and so the activity window is ready.
                 MAIN.postDelayed(() -> maybePrompt(activity), 600);
@@ -121,7 +123,8 @@ public class ShizukuBinderProvider extends ContentProvider {
 
             private boolean maybePromptCallPhone(Activity activity) {
                 if (promptedCallPhoneThisSession || Build.VERSION.SDK_INT < 23) return false;
-                if (!isFeatureEnabled(activity, "app.flip.emergency.ENABLED", false)) {
+                if (!PatchSettings.isEmergencyPatchInstalled(activity)
+                        || !PatchSettings.isEmergencyEnabled(activity)) {
                     return false;
                 }
                 if (activity.checkSelfPermission(Manifest.permission.CALL_PHONE)
@@ -161,6 +164,13 @@ public class ShizukuBinderProvider extends ContentProvider {
 
             private void maybePromptShizuku(Activity activity) {
                 if (promptedShizukuThisSession) return;
+                boolean emergencyActive = PatchSettings.isEmergencyPatchInstalled(activity)
+                        && PatchSettings.isEmergencyEnabled(activity);
+                boolean keepAliveActive = PatchSettings.isKeepAlivePatchInstalled(activity)
+                        && PatchSettings.isKeepAliveEnabled(activity);
+                if (!emergencyActive && !keepAliveActive) {
+                    return;
+                }
                 if (!ShizukuBridge.isRunning(activity) || ShizukuBridge.isAuthorized(activity)) {
                     return;
                 }
@@ -171,16 +181,14 @@ public class ShizukuBinderProvider extends ContentProvider {
                 }
                 promptedShizukuThisSession = true;
                 prefs.edit().putLong(KEY_ASKED_SHIZUKU, now).apply();
-                boolean emergencyEnabled = isFeatureEnabled(activity, "app.flip.emergency.ENABLED", false);
-                boolean keepAliveEnabled = isFeatureEnabled(activity, "app.flip.keepalive.ENABLED", false);
                 String title;
                 String msg;
-                if (emergencyEnabled && keepAliveEnabled) {
+                if (emergencyActive && keepAliveActive) {
                     title = "Enable Shizuku for Voice";
                     msg = "Shizuku is running on this device. Granting permission lets Google Voice keep "
                             + "MicroG Cloud Messaging alive for incoming call notifications and act as an "
                             + "automatic backup for 911 calls.";
-                } else if (keepAliveEnabled) {
+                } else if (keepAliveActive) {
                     title = "Keep MicroG Cloud Messaging alive";
                     msg = "Shizuku is running on this device. Granting permission lets Google Voice keep "
                             + "MicroG RE and Cloud Messaging awake so incoming call notifications arrive reliably.";
@@ -202,21 +210,10 @@ public class ShizukuBinderProvider extends ContentProvider {
                 }
             }
 
-            private boolean isFeatureEnabled(Context context, String metaKey, boolean defaultValue) {
-                try {
-                    ApplicationInfo ai = context.getPackageManager().getApplicationInfo(
-                            context.getPackageName(), PackageManager.GET_META_DATA);
-                    if (ai != null && ai.metaData != null && ai.metaData.containsKey(metaKey)) {
-                        return ai.metaData.getBoolean(metaKey, defaultValue);
-                    }
-                } catch (Throwable ignored) {
-                }
-                return defaultValue;
-            }
-
             private boolean isExcludedActivity(Activity activity) {
                 String name = activity.getClass().getName();
-                return name.equals("app.flip.emergency.EmergencyDialActivity")
+                return name.equals("app.flip.emergency.PatchSettingsActivity")
+                        || name.equals("app.flip.emergency.EmergencyDialActivity")
                         || name.equals("app.flip.voicedialer.extension.DialActivity")
                         || name.equals("app.flip.voicedialer.extension.InCallActivity");
             }

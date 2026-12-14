@@ -6,15 +6,12 @@ import android.content.ContentProvider;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
-import android.content.pm.ApplicationInfo;
-import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
 import android.os.SystemClock;
 import android.util.Log;
 
-import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -38,12 +35,6 @@ public class MicroGKeepAlive extends ContentProvider {
     static final String ACTION_TICK = "app.flip.emergency.ACTION_MICROG_KEEPALIVE_TICK";
     private static final int ALARM_REQUEST_CODE = 9112;
 
-    private static final String META_GMS_PACKAGE = "app.flip.keepalive.GMS_PACKAGE";
-    private static final String META_INTERVAL_MINUTES = "app.flip.keepalive.INTERVAL_MINUTES";
-    private static final String META_HYPEROS_WHITELIST = "app.flip.keepalive.HYPEROS_WHITELIST";
-
-    private static final String DEFAULT_GMS_PACKAGE = "app.revanced.android.gms";
-    private static final int DEFAULT_INTERVAL_MINUTES = 3;
     private static final long EXEMPTION_REFRESH_MS = 60L * 60L * 1000L;
     private static final long UNAVAILABLE_LOG_COOLDOWN_MS = 30L * 60L * 1000L;
     private static final long CMD_TIMEOUT_MS = 6_000L;
@@ -73,26 +64,63 @@ public class MicroGKeepAlive extends ContentProvider {
             if (initialized) return;
             initialized = true;
         }
-        Log.w(TAG, "MicroG keep-alive initialized (per-app only, interval=" + getIntervalMinutes(appContext) + "m)");
-        scheduleNextTick(appContext);
-        ShizukuBridge.addOnAuthorizedListener(() -> runTick(appContext, true));
+        Log.w(TAG, "MicroG keep-alive initialized (per-app only, enabled="
+                + PatchSettings.isKeepAliveEnabled(appContext)
+                + ", interval=" + PatchSettings.getKeepAliveIntervalMinutes(appContext) + "m)");
+        if (PatchSettings.isKeepAliveEnabled(appContext)) {
+            scheduleNextTick(appContext);
+        } else {
+            cancelScheduledTick(appContext);
+        }
+        ShizukuBridge.addOnAuthorizedListener(() -> {
+            if (PatchSettings.isKeepAliveEnabled(appContext)) {
+                runTick(appContext, true);
+            }
+        });
     }
 
-    public static void scheduleNextTick(Context context) {
+    public static void onSettingsChanged(Context context) {
+        if (context == null) return;
+        final Context ctx = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        if (!PatchSettings.isKeepAliveEnabled(ctx)) {
+            cancelScheduledTick(ctx);
+            PatchSettings.recordKeepAliveStatus(ctx, "Disabled");
+            Log.w(TAG, "MicroG keep-alive disabled in Patch settings");
+            return;
+        }
+        scheduleNextTick(ctx);
+        Thread t = new Thread(() -> runTick(ctx, true), "MorpheKeepAliveApply");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    public static void cancelScheduledTick(Context context) {
         if (context == null) return;
         Context ctx = context.getApplicationContext() != null ? context.getApplicationContext() : context;
         try {
             AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
             if (am == null) return;
+            PendingIntent pi = buildTickPendingIntent(ctx);
+            am.cancel(pi);
+        } catch (Throwable t) {
+            Log.w(TAG, "Failed to cancel keep-alive alarm: " + t.getMessage());
+        }
+    }
 
-            Intent intent = new Intent(ctx, MicroGKeepAliveReceiver.class);
-            intent.setAction(ACTION_TICK);
-            int flags = PendingIntent.FLAG_UPDATE_CURRENT;
-            if (Build.VERSION.SDK_INT >= 23) {
-                flags |= PendingIntent.FLAG_IMMUTABLE;
-            }
-            PendingIntent pi = PendingIntent.getBroadcast(ctx, ALARM_REQUEST_CODE, intent, flags);
-            long triggerAt = SystemClock.elapsedRealtime() + getIntervalMinutes(ctx) * 60_000L;
+    public static void scheduleNextTick(Context context) {
+        if (context == null) return;
+        Context ctx = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        if (!PatchSettings.isKeepAliveEnabled(ctx)) {
+            cancelScheduledTick(ctx);
+            return;
+        }
+        try {
+            AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
+            if (am == null) return;
+
+            PendingIntent pi = buildTickPendingIntent(ctx);
+            long triggerAt = SystemClock.elapsedRealtime()
+                    + PatchSettings.getKeepAliveIntervalMinutes(ctx) * 60_000L;
 
             if (Build.VERSION.SDK_INT >= 23) {
                 am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
@@ -104,36 +132,71 @@ public class MicroGKeepAlive extends ContentProvider {
         }
     }
 
-    public static void runTick(Context context, boolean forceExemptions) {
-        if (context == null) return;
+    private static PendingIntent buildTickPendingIntent(Context ctx) {
+        Intent intent = new Intent(ctx, MicroGKeepAliveReceiver.class);
+        intent.setAction(ACTION_TICK);
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= 23) {
+            flags |= PendingIntent.FLAG_IMMUTABLE;
+        }
+        return PendingIntent.getBroadcast(ctx, ALARM_REQUEST_CODE, intent, flags);
+    }
+
+    public static String runTick(Context context, boolean forceExemptions) {
+        if (context == null) return "Context unavailable";
         Context ctx = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        if (!PatchSettings.isKeepAliveEnabled(ctx)) {
+            PatchSettings.recordKeepAliveStatus(ctx, "Disabled");
+            return "Disabled";
+        }
         if (!TICK_IN_PROGRESS.compareAndSet(false, true)) {
-            return;
+            return "Tick already in progress";
         }
         try {
-            if (!ShizukuBridge.isRunning(ctx) || !ShizukuBridge.isAuthorized(ctx)) {
+            if (!ShizukuBridge.isRunning(ctx)) {
                 long now = SystemClock.elapsedRealtime();
                 if (lastUnavailableLogMs == 0 || (now - lastUnavailableLogMs) >= UNAVAILABLE_LOG_COOLDOWN_MS) {
                     lastUnavailableLogMs = now;
-                    Log.w(TAG, "Shizuku not running or not authorized; skipping MicroG keep-alive tick");
+                    Log.w(TAG, "Shizuku not running; skipping MicroG keep-alive tick");
                 }
-                return;
+                String msg = "Skipped — Shizuku not running";
+                PatchSettings.recordKeepAliveStatus(ctx, msg);
+                return msg;
+            }
+            if (!ShizukuBridge.isAuthorized(ctx)) {
+                long now = SystemClock.elapsedRealtime();
+                if (lastUnavailableLogMs == 0 || (now - lastUnavailableLogMs) >= UNAVAILABLE_LOG_COOLDOWN_MS) {
+                    lastUnavailableLogMs = now;
+                    Log.w(TAG, "Shizuku not authorized; skipping MicroG keep-alive tick");
+                }
+                String msg = "Skipped — Shizuku not authorized";
+                PatchSettings.recordKeepAliveStatus(ctx, msg);
+                return msg;
             }
 
-            String gmsPkg = sanitizePackage(getGmsPackage(ctx));
+            String gmsPkg = sanitizePackage(PatchSettings.getGmsPackage(ctx));
             String selfPkg = sanitizePackage(ctx.getPackageName());
-            if (gmsPkg.isEmpty() || selfPkg.isEmpty()) return;
+            if (gmsPkg.isEmpty() || selfPkg.isEmpty()) return "Invalid package name";
 
             long now = SystemClock.elapsedRealtime();
+            boolean appliedExemptions = false;
             if (forceExemptions || lastExemptionsAppliedMs == 0
                     || (now - lastExemptionsAppliedMs) >= EXEMPTION_REFRESH_MS) {
-                applyPerAppExemptions(ctx, gmsPkg, selfPkg, isHyperOsWhitelistEnabled(ctx));
+                applyPerAppExemptions(ctx, gmsPkg, selfPkg, PatchSettings.isKeepAliveHyperOsEnabled(ctx));
                 lastExemptionsAppliedMs = now;
+                appliedExemptions = true;
             }
 
-            nudgeMicroGCloudMessaging(ctx, gmsPkg);
+            boolean nudged = nudgeMicroGCloudMessaging(ctx, gmsPkg);
+            String status = (appliedExemptions ? "Exemptions refreshed; " : "")
+                    + (nudged ? "MicroG MCS nudged" : "MCS nudge returned error (check logs)");
+            PatchSettings.recordKeepAliveStatus(ctx, status);
+            return status;
         } catch (Throwable t) {
             Log.e(TAG, "MicroG keep-alive tick failed", t);
+            String msg = "Failed: " + t.getMessage();
+            PatchSettings.recordKeepAliveStatus(ctx, msg);
+            return msg;
         } finally {
             TICK_IN_PROGRESS.set(false);
         }
@@ -144,7 +207,7 @@ public class MicroGKeepAlive extends ContentProvider {
         appendPkgExemptions(script, gmsPkg);
         appendPkgExemptions(script, selfPkg);
 
-        if (hyperOsWhitelist && isXiaomiDevice()) {
+        if (hyperOsWhitelist && PatchSettings.isXiaomiDevice()) {
             // Strictly per-app HyperOS whitelists — preserves any existing entries and never disables
             // battery management, freezer, or network throttling globally for other apps.
             script.append("add_wl() { ")
@@ -166,7 +229,7 @@ public class MicroGKeepAlive extends ContentProvider {
                 new String[]{"sh", "-c", script.toString()},
                 CMD_TIMEOUT_MS);
         Log.w(TAG, "Applied per-app exemptions (gms=" + gmsPkg + ", self=" + selfPkg
-                + ", hyperOsWhitelist=" + (hyperOsWhitelist && isXiaomiDevice())
+                + ", hyperOsWhitelist=" + (hyperOsWhitelist && PatchSettings.isXiaomiDevice())
                 + ") exit=" + res.exitCode + (res.output.isEmpty() ? "" : " out=" + res.output));
     }
 
@@ -180,7 +243,7 @@ public class MicroGKeepAlive extends ContentProvider {
         sb.append("am set-standby-bucket ").append(pkg).append(" active 2>/dev/null; ");
     }
 
-    private static void nudgeMicroGCloudMessaging(Context ctx, String gmsPkg) {
+    private static boolean nudgeMicroGCloudMessaging(Context ctx, String gmsPkg) {
         String mcsComponent = gmsPkg + "/org.microg.gms.gcm.McsService";
         String triggerComponent = gmsPkg + "/org.microg.gms.gcm.TriggerReceiver";
         String basePrefix = gmsPkg.endsWith(".android.gms")
@@ -201,53 +264,7 @@ public class MicroGKeepAlive extends ContentProvider {
                 new String[]{"sh", "-c", cmd},
                 CMD_TIMEOUT_MS);
         Log.d(TAG, "MicroG MCS nudge exit=" + res.exitCode + " out=" + res.output);
-    }
-
-    private static boolean isXiaomiDevice() {
-        String mfr = Build.MANUFACTURER == null ? "" : Build.MANUFACTURER.toLowerCase(Locale.US);
-        String brand = Build.BRAND == null ? "" : Build.BRAND.toLowerCase(Locale.US);
-        return mfr.contains("xiaomi") || mfr.contains("redmi") || mfr.contains("poco")
-                || brand.contains("xiaomi") || brand.contains("redmi") || brand.contains("poco");
-    }
-
-    private static String getGmsPackage(Context ctx) {
-        try {
-            ApplicationInfo ai = ctx.getPackageManager().getApplicationInfo(
-                    ctx.getPackageName(), PackageManager.GET_META_DATA);
-            if (ai != null && ai.metaData != null) {
-                String pkg = ai.metaData.getString(META_GMS_PACKAGE);
-                if (pkg != null && !pkg.trim().isEmpty()) {
-                    return pkg.trim();
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-        return DEFAULT_GMS_PACKAGE;
-    }
-
-    private static int getIntervalMinutes(Context ctx) {
-        try {
-            ApplicationInfo ai = ctx.getPackageManager().getApplicationInfo(
-                    ctx.getPackageName(), PackageManager.GET_META_DATA);
-            if (ai != null && ai.metaData != null && ai.metaData.containsKey(META_INTERVAL_MINUTES)) {
-                int val = ai.metaData.getInt(META_INTERVAL_MINUTES, DEFAULT_INTERVAL_MINUTES);
-                return Math.max(1, Math.min(60, val));
-            }
-        } catch (Throwable ignored) {
-        }
-        return DEFAULT_INTERVAL_MINUTES;
-    }
-
-    private static boolean isHyperOsWhitelistEnabled(Context ctx) {
-        try {
-            ApplicationInfo ai = ctx.getPackageManager().getApplicationInfo(
-                    ctx.getPackageName(), PackageManager.GET_META_DATA);
-            if (ai != null && ai.metaData != null && ai.metaData.containsKey(META_HYPEROS_WHITELIST)) {
-                return ai.metaData.getBoolean(META_HYPEROS_WHITELIST, true);
-            }
-        } catch (Throwable ignored) {
-        }
-        return true;
+        return res.exitCode == 0;
     }
 
     private static String sanitizePackage(String pkg) {

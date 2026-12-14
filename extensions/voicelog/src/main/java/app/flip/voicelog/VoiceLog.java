@@ -5,6 +5,9 @@ import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
@@ -27,31 +30,93 @@ import java.util.Locale;
 /**
  * Records this app's own logcat (all of its processes) into Downloads/morphe-voice-logcat-<time>.txt,
  * so a log can be collected from the phone without a computer.
- * Started by a content provider, which Android creates before Application.onCreate.
+ * Started by a content provider before Application.onCreate when enabled, and can be toggled on/off
+ * live from Patch settings without repatching or restarting the app.
  */
 public class VoiceLog extends ContentProvider {
     private static final String TAG = "MorpheVoiceLog";
+    private static final String PREFS_NAME = "morphe_patch_settings";
+    private static final String KEY_DEBUGLOG_ENABLED = "debuglog_enabled";
+    private static final String META_START_ENABLED = "app.flip.voicelog.START_ENABLED";
     private static final long MAX_BYTES = 8L * 1024 * 1024;
-    private static boolean started;
+
+    private static final Object LOCK = new Object();
+    private static volatile boolean enabled;
+    private static volatile boolean running;
+    private static volatile String currentFileName = "";
+    private static volatile java.lang.Process activeProcess;
+    private static int generation;
 
     @Override
     public boolean onCreate() {
-        start(getContext());
+        Context ctx = getContext();
+        if (ctx != null) {
+            boolean shouldStart = resolveInitialEnabled(ctx);
+            enabled = shouldStart;
+            if (shouldStart) {
+                start(ctx);
+            }
+        }
         return true;
     }
 
-    static synchronized void start(Context context) {
-        if (started || context == null) return;
-        started = true;
+    private static boolean resolveInitialEnabled(Context context) {
+        Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        SharedPreferences prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        if (prefs.contains(KEY_DEBUGLOG_ENABLED)) {
+            return prefs.getBoolean(KEY_DEBUGLOG_ENABLED, false);
+        }
+        try {
+            ApplicationInfo ai = app.getPackageManager().getApplicationInfo(
+                    app.getPackageName(), PackageManager.GET_META_DATA);
+            if (ai != null && ai.metaData != null && ai.metaData.containsKey(META_START_ENABLED)) {
+                return ai.metaData.getBoolean(META_START_ENABLED, false);
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    static void start(Context context) {
+        if (context == null) return;
         final Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
-        Thread thread = new Thread(() -> run(app), "MorpheVoiceLog");
+        final int myGen;
+        final String name;
+        synchronized (LOCK) {
+            enabled = true;
+            if (running) return;
+            running = true;
+            myGen = ++generation;
+            name = "morphe-voice-logcat-"
+                    + new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date()) + ".txt";
+            currentFileName = name;
+        }
+        Thread thread = new Thread(() -> run(app, name, myGen), "MorpheVoiceLog");
         thread.setDaemon(true);
         thread.start();
     }
 
-    private static void run(Context context) {
-        String name = "morphe-voice-logcat-" + new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date()) + ".txt";
+    static void stop() {
+        java.lang.Process procToKill;
+        synchronized (LOCK) {
+            enabled = false;
+            running = false;
+            generation++;
+            procToKill = activeProcess;
+            activeProcess = null;
+        }
+        if (procToKill != null) {
+            try {
+                procToKill.destroy();
+            } catch (Throwable ignored) {
+            }
+        }
+        Log.w(TAG, "Debug log capture stopped");
+    }
+
+    private static void run(Context context, String name, int myGen) {
         OutputStream out = null;
+        java.lang.Process logcat = null;
         try {
             out = open(context, name);
             if (out == null) return;
@@ -61,12 +126,21 @@ public class VoiceLog extends ContentProvider {
             out.flush();
 
             // Own-UID logs only (no READ_LOGS needed); includes the last part of the buffer.
-            java.lang.Process logcat = Runtime.getRuntime().exec(new String[]{"logcat", "-v", "threadtime", "-T", "2000"});
+            logcat = Runtime.getRuntime().exec(new String[]{"logcat", "-v", "threadtime", "-T", "2000"});
+            synchronized (LOCK) {
+                if (generation != myGen || !enabled) {
+                    logcat.destroy();
+                    return;
+                }
+                activeProcess = logcat;
+            }
+            Log.w(TAG, "Debug log capture started: Downloads/" + name);
+
             BufferedReader reader = new BufferedReader(new InputStreamReader(logcat.getInputStream(), StandardCharsets.UTF_8));
             long written = header.length();
             long lastFlush = System.currentTimeMillis();
             String line;
-            while ((line = reader.readLine()) != null) {
+            while (enabled && generation == myGen && (line = reader.readLine()) != null) {
                 byte[] bytes = (line + "\n").getBytes(StandardCharsets.UTF_8);
                 out.write(bytes);
                 written += bytes.length;
@@ -80,10 +154,27 @@ public class VoiceLog extends ContentProvider {
                     break;
                 }
             }
-            logcat.destroy();
+            if (!enabled) {
+                out.write("\n--- debug log stopped ---\n".getBytes(StandardCharsets.UTF_8));
+            }
+            out.flush();
         } catch (Throwable t) {
-            Log.e(TAG, "Log capture failed", t);
+            if (enabled && generation == myGen) {
+                Log.e(TAG, "Log capture failed", t);
+            }
         } finally {
+            if (logcat != null) {
+                try {
+                    logcat.destroy();
+                } catch (Throwable ignored) {
+                }
+            }
+            synchronized (LOCK) {
+                if (generation == myGen) {
+                    running = false;
+                    activeProcess = null;
+                }
+            }
             try {
                 if (out != null) out.close();
             } catch (Throwable ignored) {
@@ -107,11 +198,13 @@ public class VoiceLog extends ContentProvider {
 
     /** Called at the start of FirebaseMessagingService's intent handler: logs every push that arrives. */
     public static void onPush(Intent intent) {
+        if (!enabled) return;
         try {
             StringBuilder sb = new StringBuilder("PUSH action=").append(intent == null ? null : intent.getAction());
             Bundle extras = intent == null ? null : intent.getExtras();
             if (extras != null) {
                 for (String key : extras.keySet()) {
+                    @SuppressWarnings("deprecation")
                     Object value = extras.get(key);
                     String text = String.valueOf(value);
                     if (text.length() > 400) text = text.substring(0, 400) + "...";
@@ -122,6 +215,41 @@ public class VoiceLog extends ContentProvider {
         } catch (Throwable t) {
             Log.e(TAG, "onPush logging failed", t);
         }
+    }
+
+    @Override
+    public Bundle call(String method, String arg, Bundle extras) {
+        if (method == null) return null;
+        Context ctx = getContext();
+        if ("setEnabled".equals(method)) {
+            boolean enable = "true".equalsIgnoreCase(arg);
+            if (ctx != null) {
+                Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+                app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                        .edit()
+                        .putBoolean(KEY_DEBUGLOG_ENABLED, enable)
+                        .apply();
+            }
+            if (enable) {
+                start(ctx);
+            } else {
+                stop();
+            }
+            return buildStatusBundle();
+        }
+        if ("status".equals(method)) {
+            return buildStatusBundle();
+        }
+        return null;
+    }
+
+    private static Bundle buildStatusBundle() {
+        Bundle b = new Bundle();
+        b.putBoolean("installed", true);
+        b.putBoolean("enabled", enabled);
+        b.putBoolean("running", running);
+        b.putString("fileName", currentFileName == null ? "" : currentFileName);
+        return b;
     }
 
     @Override

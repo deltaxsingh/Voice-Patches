@@ -180,7 +180,8 @@ val defaultPhoneAppPatch = patch(
         default = "",
         title = "Test emergency number (optional)",
         description = "Optional non-emergency phone number to treat as an emergency call for safely testing " +
-            "the override without ADB (never triggers 5x-power Emergency SOS). Leave blank for normal use.",
+            "the override without ADB (never triggers 5x-power Emergency SOS). Can also be set or cleared " +
+            "live anytime inside Patch settings. Leave blank for normal use.",
         required = false,
     ) { it == null || it.isBlank() || it.any(Char::isDigit) }
 

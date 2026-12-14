@@ -123,11 +123,16 @@ public class PatchSettingsActivity extends Activity {
         super.onCreate(savedInstanceState);
         EmergencyCallHandler.init(this);
         initPalette();
-        configureSystemBars();
         if (getWindow() != null) {
             getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN);
         }
-        setContentView(buildRootLayout());
+        View root = buildRootLayout();
+        setContentView(root);
+        configureSystemBars();
+        root.post(this::configureSystemBars);
+        if (Build.VERSION.SDK_INT >= 20) {
+            root.requestApplyInsets();
+        }
         refreshAll();
     }
 
@@ -190,28 +195,31 @@ public class PatchSettingsActivity extends Activity {
 
     @SuppressWarnings("deprecation")
     private void configureSystemBars() {
-        Window window = getWindow();
-        if (window == null) return;
-        if (Build.VERSION.SDK_INT >= 21 && Build.VERSION.SDK_INT < 35) {
-            window.setStatusBarColor(colorBg);
-            window.setNavigationBarColor(colorBg);
-        }
-        if (Build.VERSION.SDK_INT >= 30) {
-            WindowInsetsController controller = window.getInsetsController();
-            if (controller != null) {
-                int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
-                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
-                controller.setSystemBarsAppearance(darkMode ? 0 : mask, mask);
-            }
-        } else if (Build.VERSION.SDK_INT >= 23 && !darkMode) {
+        try {
+            Window window = getWindow();
+            if (window == null) return;
             View decor = window.getDecorView();
-            if (decor != null) {
+            if (decor == null) return;
+            if (Build.VERSION.SDK_INT >= 21 && Build.VERSION.SDK_INT < 35) {
+                window.setStatusBarColor(colorBg);
+                window.setNavigationBarColor(colorBg);
+            }
+            if (Build.VERSION.SDK_INT >= 30) {
+                WindowInsetsController controller = decor.getWindowInsetsController();
+                if (controller != null) {
+                    int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                            | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                    controller.setSystemBarsAppearance(darkMode ? 0 : mask, mask);
+                }
+            } else if (Build.VERSION.SDK_INT >= 23 && !darkMode) {
                 int flags = decor.getSystemUiVisibility() | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
                 if (Build.VERSION.SDK_INT >= 26) {
                     flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
                 }
                 decor.setSystemUiVisibility(flags);
             }
+        } catch (Throwable t) {
+            Log.w(TAG, "configureSystemBars skipped: " + t.getMessage());
         }
     }
 

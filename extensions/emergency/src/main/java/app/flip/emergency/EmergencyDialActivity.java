@@ -12,7 +12,7 @@ import android.util.Log;
  * EmergencyCallHandler's 4-tier escalation chain; forwards all normal numbers to voicedialer's DialActivity.
  */
 public class EmergencyDialActivity extends Activity {
-    private static final String TAG = "FlipEmergencyDial";
+    private static final String TAG = "MorpheEmergencyDial";
     private static final String VOICE_DIAL_ACTIVITY = "app.flip.voicedialer.extension.DialActivity";
 
     @Override

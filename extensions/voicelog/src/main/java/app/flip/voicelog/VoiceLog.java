@@ -25,12 +25,12 @@ import java.util.Date;
 import java.util.Locale;
 
 /**
- * Records this app's own logcat (all of its processes) into Downloads/voice-logcat-<time>.txt,
+ * Records this app's own logcat (all of its processes) into Downloads/morphe-voice-logcat-<time>.txt,
  * so a log can be collected from the phone without a computer.
  * Started by a content provider, which Android creates before Application.onCreate.
  */
 public class VoiceLog extends ContentProvider {
-    private static final String TAG = "FlipVoiceLog";
+    private static final String TAG = "MorpheVoiceLog";
     private static final long MAX_BYTES = 8L * 1024 * 1024;
     private static boolean started;
 
@@ -44,18 +44,18 @@ public class VoiceLog extends ContentProvider {
         if (started || context == null) return;
         started = true;
         final Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
-        Thread thread = new Thread(() -> run(app), "FlipVoiceLog");
+        Thread thread = new Thread(() -> run(app), "MorpheVoiceLog");
         thread.setDaemon(true);
         thread.start();
     }
 
     private static void run(Context context) {
-        String name = "voice-logcat-" + new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date()) + ".txt";
+        String name = "morphe-voice-logcat-" + new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date()) + ".txt";
         OutputStream out = null;
         try {
             out = open(context, name);
             if (out == null) return;
-            String header = "Voice logcat, pid " + Process.myPid() + ", " + Build.MANUFACTURER + " " + Build.MODEL
+            String header = "Morphe Voice logcat, pid " + Process.myPid() + ", " + Build.MANUFACTURER + " " + Build.MODEL
                     + ", Android " + Build.VERSION.RELEASE + " (SDK " + Build.VERSION.SDK_INT + ")\n";
             out.write(header.getBytes(StandardCharsets.UTF_8));
             out.flush();

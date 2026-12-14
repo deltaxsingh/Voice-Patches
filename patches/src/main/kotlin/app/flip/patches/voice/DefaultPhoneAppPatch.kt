@@ -142,10 +142,10 @@ private val emergencyCallOverridePatch = patch {
                 """
                 invoke-static/range { v$numReg .. v$numReg }, $EMERGENCY_HANDLER->isEmergencyOrTest(Ljava/lang/String;)Z
                 move-result v$strReg
-                if-eqz v$strReg, :flip_not_emergency
+                if-eqz v$strReg, :morphe_not_emergency
                 const/16 v$strReg, 0x1
                 return v$strReg
-                :flip_not_emergency
+                :morphe_not_emergency
                 nop
                 """.trimIndent(),
             )
@@ -255,7 +255,7 @@ val defaultPhoneAppPatch = patch(
             application.add(
                 "provider",
                 "android:name" to "$EXT.LogProvider",
-                "android:authorities" to "$packageName.flipvoicepatchlog",
+                "android:authorities" to "$packageName.morphevoicepatchlog",
                 "android:exported" to "false",
                 "android:initOrder" to "2147483647",
             )

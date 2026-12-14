@@ -33,7 +33,7 @@ import java.util.Map;
  *   Tier 4: Preloaded stock system Phone / Emergency dialer pre-filled with the number (never loops to self)
  */
 public final class EmergencyCallHandler {
-    private static final String TAG = "FlipEmergencyCall";
+    private static final String TAG = "MorpheEmergencyCall";
     private static final String META_TEST_NUMBER = "app.flip.emergency.TEST_NUMBER";
     private static final String ORIGINAL_VOICE_PACKAGE = "com.google.android.apps.googlevoice";
     private static final long REENTRANCY_WINDOW_MS = 4_000L;
@@ -286,7 +286,7 @@ public final class EmergencyCallHandler {
         // Shizuku commands can never trigger an ANR.
         final int asyncStartTier = Math.max(startTier, 2);
         Thread worker = new Thread(() -> runFallbacks(app, number, isRealEmergency, asyncStartTier),
-                "FlipEmergencyExec");
+                "MorpheEmergencyExec");
         worker.setPriority(Thread.MAX_PRIORITY);
         worker.start();
     }

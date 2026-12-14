@@ -183,11 +183,15 @@ public class MicroGKeepAlive extends ContentProvider {
     private static void nudgeMicroGCloudMessaging(Context ctx, String gmsPkg) {
         String mcsComponent = gmsPkg + "/org.microg.gms.gcm.McsService";
         String triggerComponent = gmsPkg + "/org.microg.gms.gcm.TriggerReceiver";
+        String basePrefix = gmsPkg.endsWith(".android.gms")
+                ? gmsPkg.substring(0, gmsPkg.length() - ".android.gms".length())
+                : "app.revanced";
+        String reconnectAction = basePrefix + ".gms.gcm.RECONNECT";
         String cmd = "out=$(am start-service -a org.microg.gms.gcm.mcs.CONNECT -n " + mcsComponent + " 2>&1); "
                 + "rc=$?; "
                 + "case \"$out\" in *[Ee]rror:*|*[Ee]xception*|*\"not allowed\"*) rc=1 ;; esac; "
                 + "if [ $rc -ne 0 ]; then "
-                + "  am broadcast -a org.microg.gms.gcm.RECONNECT -n " + triggerComponent + " 2>&1; "
+                + "  am broadcast -a " + reconnectAction + " -n " + triggerComponent + " 2>&1; "
                 + "else "
                 + "  am start-service -a org.microg.gms.gcm.mcs.HEARTBEAT -n " + mcsComponent + " 2>&1; "
                 + "fi";

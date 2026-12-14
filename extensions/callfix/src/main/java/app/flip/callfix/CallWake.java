@@ -32,7 +32,7 @@ import java.util.concurrent.TimeUnit;
  * so for incoming-call pushes this shows an invisible 1x1 overlay for a few seconds first.
  */
 public class CallWake extends ContentProvider {
-    private static final String TAG = "FlipCallWake";
+    private static final String TAG = "MorpheCallWake";
     private static final long OVERLAY_MS = 20_000;
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static View overlay;
@@ -129,7 +129,7 @@ public class CallWake extends ContentProvider {
             @Override
             public void onActivityResumed(Activity activity) {
                 if (asked || Build.VERSION.SDK_INT < 23 || Settings.canDrawOverlays(activity)) return;
-                SharedPreferences prefs = activity.getSharedPreferences("flip_callfix", Context.MODE_PRIVATE);
+                SharedPreferences prefs = activity.getSharedPreferences("morphe_callfix", Context.MODE_PRIVATE);
                 long lastAsked = prefs.getLong("asked", 0);
                 if (System.currentTimeMillis() - lastAsked < 24L * 60 * 60 * 1000) return;
                 asked = true;

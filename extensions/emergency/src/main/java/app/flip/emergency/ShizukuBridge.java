@@ -23,7 +23,7 @@ import moe.shizuku.api.BinderContainer;
  * Talks directly to moe.shizuku.server.IShizukuService over Binder without bundling external libraries.
  */
 public final class ShizukuBridge {
-    private static final String TAG = "FlipEmergencyShizuku";
+    private static final String TAG = "MorpheEmergencyShizuku";
 
     static final String EXTRA_BINDER = "moe.shizuku.privileged.api.intent.extra.BINDER";
     static final String METHOD_SEND_BINDER = "sendBinder";
@@ -429,7 +429,7 @@ public final class ShizukuBridge {
                 }
             } catch (Throwable ignored) {
             }
-        }, "FlipShizukuDrain");
+        }, "MorpheShizukuDrain");
         t.setDaemon(true);
         t.start();
         return t;

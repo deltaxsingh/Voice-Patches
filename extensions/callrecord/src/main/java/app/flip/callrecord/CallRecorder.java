@@ -35,7 +35,7 @@ import java.util.Locale;
  * The two sides are lined up by time, mixed to mono, and encoded to AAC.
  */
 public class CallRecorder extends ContentProvider {
-    private static final String TAG = "FlipCallRecorder";
+    private static final String TAG = "MorpheCallRecorder";
     private static final int RATE = 48000;
     private static final int RING = RATE * 10;
     /** A side that sent nothing for this long is treated as silent so the other side keeps flowing. */
@@ -170,7 +170,7 @@ public class CallRecorder extends ContentProvider {
         }
 
         void start() {
-            Thread t = new Thread(this, "FlipCallRecorder");
+            Thread t = new Thread(this, "MorpheCallRecorder");
             t.setDaemon(true);
             t.start();
         }

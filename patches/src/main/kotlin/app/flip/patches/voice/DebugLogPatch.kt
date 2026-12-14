@@ -20,7 +20,7 @@ internal object FirebaseMessagingHandleIntentFingerprint : Fingerprint(
 @Suppress("unused")
 val debugLogPatch = patch(
     name = "Debug log",
-    description = "Saves the app's own log to Downloads/voice-logcat-<time>.txt each time the app starts, " +
+    description = "Saves the app's own log to Downloads/morphe-voice-logcat-<time>.txt each time the app starts, " +
         "including every push message it receives. For troubleshooting only.",
     default = false,
 ) {

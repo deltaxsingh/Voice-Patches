@@ -28,8 +28,8 @@ import moe.shizuku.api.BinderContainer;
  * and handles proactive one-time setup prompts for CALL_PHONE and optional Shizuku permission.
  */
 public class ShizukuBinderProvider extends ContentProvider {
-    private static final String TAG = "FlipEmergencyProvider";
-    private static final String PREFS = "flip_emergency";
+    private static final String TAG = "MorpheEmergencyProvider";
+    private static final String PREFS = "morphe_emergency";
     private static final String KEY_ASKED_CALL_PHONE = "asked_call_phone";
     private static final String KEY_ASKED_SHIZUKU = "asked_shizuku";
     private static final long PROMPT_COOLDOWN_MS = 24L * 60 * 60 * 1000;

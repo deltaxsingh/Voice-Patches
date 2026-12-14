@@ -5,7 +5,7 @@ import app.morphe.patcher.patch.AppTarget
 import app.morphe.patcher.patch.Compatibility
 
 internal const val VOICE_PACKAGE = "com.google.android.apps.googlevoice"
-internal const val DEFAULT_PATCHED_PACKAGE = "app.flip.googlevoice"
+internal const val DEFAULT_PATCHED_PACKAGE = "app.morphe.googlevoice"
 
 /** SHA-1 of the certificate Google signs Voice with (checked on APKMirror, same key as YouTube). */
 internal const val VOICE_SIGNATURE = "24bb24c05e47e0aefa68a58a766179d9b613a600"

@@ -3,11 +3,11 @@ group = "app.flip"
 patches {
     about {
         name = "Google Voice Patches"
-        description = "Google Voice as the default phone app, with MicroG (GmsCore) support"
-        source = "https://github.com/abegumbo-ui/gvoice-patches"
-        author = "abegumbo-ui"
+        description = "Google Voice as the default phone app with 911 override, MicroG (GmsCore) support, keep-alive, and call recording"
+        source = "https://github.com/deltaxsingh/Voice-Patches"
+        author = "deltaxsingh (based on abegumbo-ui)"
         contact = "na"
-        website = "https://github.com/abegumbo-ui/gvoice-patches"
+        website = "https://github.com/deltaxsingh/Voice-Patches"
         license = "GPLv3"
     }
 }

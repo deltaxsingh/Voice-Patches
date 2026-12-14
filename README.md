@@ -1,33 +1,55 @@
-# Google Voice patches for Morphe
+# Google Voice Patches for Morphe
 
-Use Google Voice without Google Play Services sign-in problems, and as the default phone app.
+Use Google Voice without Google Play Services sign-in problems, as your default phone app with a redundant 911 emergency call override, automatic call recording, and Shizuku-assisted MicroG keep-alive for aggressive OEM ROMs like Xiaomi HyperOS.
 
 ## Add to Morphe Manager
 
 Add this patch source: `https://github.com/deltaxsingh/Voice-Patches`
 
+*(If the repository is set to private, download the `.mpp` bundle directly from the **Releases** tab and import it into Morphe Manager.)*
+
 ## Patches
 
 | Patch | What it does |
 | --- | --- |
-| **GmsCore support** | Uses MicroG RE (install it from Morphe Manager) instead of Google Play Services, so the re-signed app can sign in and get push messages. Installs as `app.morphe.googlevoice`, next to the original. |
-| **Incoming call fix** | Makes incoming calls ring. MicroG can't wake the app for calls like Play Services does, so the app briefly shows an invisible overlay when a call arrives. Asks once for "Appear on top". |
-| **MicroG keep-alive** | Uses Shizuku (when running and authorized) to apply OS-level Doze, background, wakelock, and standby-bucket exemptions to MicroG RE and Voice, disable Android's cached app freezer / Xiaomi HyperOS Greezer throttling, and periodically nudge MicroG RE's Cloud Messaging (`McsService`) so incoming call notifications stay alive. Configurable `heartbeatIntervalMinutes` (default `3`) and `applyFreezerTweaks` (default `true`). |
-| **Default phone app** | Lets Voice be picked in Settings > Apps > Default apps > Phone app. Tapping a phone number opens Voice; carrier calls get a basic in-call screen; 911 and other emergency numbers bypass the default-dialer loop and place the call directly via `TelecomManager.placeCall()`, falling back to Shizuku `CALL_PRIVILEGED`, guarded 5× power-button Emergency SOS (only for real emergency numbers when enabled), or the preloaded stock Phone/Emergency dialer. Includes an optional `testEmergencyNumber` patch option for safe testing without ADB. |
-| **Call recording** | Records every incoming and outgoing call, both sides, to `Recordings/Voice calls/` as .m4a, named with the contact/number, time and direction. Works for calls over Wi-Fi or mobile data (Voice settings > Calls > Making and receiving calls > Prefer Wi-Fi and mobile data); calls Voice sends through the carrier can't be recorded. |
-| **Debug log** (off by default) | Saves the app's log and every push it receives to `Downloads/morphe-voice-logcat-<time>.txt`. |
+| **GmsCore support** | Uses MicroG RE (install it from Morphe Manager) instead of Google Play Services so the re-signed app can sign in and receive push messages. Installs as `app.morphe.googlevoice` (configurable via `packageName`), next to the original. |
+| **Incoming call fix** | Makes incoming calls ring over MicroG by briefly displaying an invisible overlay when a call push arrives so Android allows Voice's foreground call service to start. Prompts once for **Appear on top**. |
+| **MicroG keep-alive** | Uses Shizuku (when running and authorized) to apply OS-level Doze, background (`RUN_IN_BACKGROUND` / `RUN_ANY_IN_BACKGROUND`), wakelock, foreground-service, and active standby-bucket exemptions to MicroG RE (`app.revanced.android.gms`) and Voice (`app.morphe.googlevoice`), disable Android's `cached_apps_freezer` and Xiaomi HyperOS Greezer / sleep-network throttling, and periodically nudge MicroG RE's Cloud Messaging (`McsService`) so incoming call notifications stay reliable. Options: `heartbeatIntervalMinutes` (default `3`, range `1–60`) and `applyFreezerTweaks` (default `true`). |
+| **Default phone app** | Lets Voice be selected in **Settings > Apps > Default apps > Phone app**, opens Voice when tapping phone numbers, provides a basic in-call UI for carrier calls, and overrides 911 / emergency numbers with a 4-tier escalation chain so emergency calls never loop back into Voice. Option: `testEmergencyNumber` (blank by default) for safely testing without ADB. |
+| **Call recording** | Automatically records incoming and outgoing Voice calls (both sides) to `Recordings/Voice calls/` as `.m4a`, named with contact/number, timestamp, and direction. Works for Wi-Fi / mobile data VoIP calls (not carrier-routed calls). |
+| **Debug log** *(off by default)* | Captures the app's own logcat and incoming FCM push payloads to `Downloads/morphe-voice-logcat-<time>.txt` (tags: `MorpheVoiceLog`, `MorpheCallWake`, `MorpheCallRecorder`, `MorpheEmergency*`, `MorpheMicroGKeepAlive`). |
 
-Tested with Google Voice `2026.11.01.1014278023` and `2026.11.29.1036548152` (APKM from APKMirror) on a Galaxy S25, Android 17.
+## Compatibility & Testing
 
-## After installing
+- **Target app:** Google Voice `2026.11.29.1036548152` and `2026.11.01.1014278023` (APKM from APKMirror)
+- **Tested on:** Xiaomi 17, Android 17 *(original upstream patches also tested on Galaxy S25, Android 17)*
 
-1. In MicroG settings, turn on Cloud Messaging.
-2. Open Voice, sign in, and allow "Appear on top" and Phone (`CALL_PHONE`) permission when asked (Phone permission lets direct 911 placement work without delay).
-3. *(Optional, recommended on Xiaomi HyperOS)* Start Shizuku and approve the Shizuku prompt when Voice launches — this enables both the MicroG Cloud Messaging keep-alive watchdog and the Shizuku 911 backup. Also shorten MicroG RE's Cloud Messaging heartbeat (MicroG Settings > Cloud Messaging > ⋮ > Advanced) to 60–120 seconds.
-4. Set battery to Unrestricted for Voice and for MicroG.
+## How the 911 Emergency Call Override Works
 
-## Safely testing the 911 override
+When Google Voice is set as the default phone app (`ROLE_DIALER`), its built-in emergency handoff fires `ACTION_DIAL` (`tel:911`), which Android would otherwise loop straight back into Voice. **Default phone app** intercepts emergency numbers at both Google Voice's internal emergency handler and `EmergencyDialActivity` (leaving `voicedialer.mpe` untouched) and runs a 4-tier escalation chain with a 4-second re-entrancy loop guard:
 
-Do **not** test with real `911`. You can test safely in either of two ways:
-- **Without ADB:** Set the optional **Test emergency number** option on the **Default phone app** patch in Morphe Manager to a safe non-emergency number (for example, your own secondary line). The 5× power-button Emergency SOS fallback is strictly disabled for custom test numbers.
-- **With ADB:** Register a temporary test emergency number via `adb shell cmd phone emergency-number-test-mode -a <number>` (and clear it afterwards with `adb shell cmd phone emergency-number-test-mode -c`).
+1. **Tier 1 — Native `TelecomManager.placeCall()`:** Places the emergency call directly over the cellular radio using Voice's `ROLE_DIALER` status and `CALL_PHONE` permission (no Shizuku or root needed).
+2. **Tier 2 — Shizuku `CALL_PRIVILEGED` / `CALL_EMERGENCY`:** If Tier 1 fails or loops back and Shizuku is running & authorized, places the call directly via a zero-dependency Shizuku binder client.
+3. **Tier 3 — Guarded Shizuku 5× Power-Button Emergency SOS:** If Tier 2 fails, triggers Android's 5× power-key Emergency SOS — strictly disabled for custom test numbers and only runs for real emergency numbers when `emergency_gesture_enabled` is confirmed enabled (`1`).
+4. **Tier 4 — Preloaded Stock Phone / Emergency Dialer:** Always works without Shizuku (even after a reboot) by launching the preloaded OEM Phone or Emergency dialer pre-filled with the number while explicitly excluding both patched and stock Google Voice.
+
+## After Installing
+
+1. In **MicroG RE settings**, turn on **Cloud Messaging** and shorten the heartbeat interval (**Cloud Messaging > ⋮ > Advanced**) to **60–120 seconds** on both Wi-Fi and mobile data.
+2. Open patched **Voice**, sign in, and allow **Appear on top** and **Phone (`CALL_PHONE`)** permissions when prompted.
+3. Set patched **Voice** as the default phone app (**Settings > Apps > Default apps > Phone app**) so direct Tier 1 emergency call placement works.
+4. *(Recommended, especially on Xiaomi HyperOS)* Start **Shizuku** and approve the Shizuku prompt when Voice launches — this enables both **MicroG keep-alive** and the Shizuku 911 fallbacks. Reboot once after first authorization so `cached_apps_freezer disabled` takes full effect.
+5. Set battery saver to **No restrictions / Unrestricted** (and enable **Autostart** / **Display pop-up windows while running in the background** on HyperOS) for both patched Voice and MicroG RE.
+
+## Safely Testing the 911 Override
+
+Do **not** test with real `911`. Test safely in either of two ways:
+
+- **Without ADB (recommended):** Set **Test emergency number (optional)** on **Default phone app** in Morphe Manager to a safe non-emergency number you control (and enable **Debug log** to see which tier handled it in `Downloads/morphe-voice-logcat-<time>.txt` under `MorpheEmergencyCall`). Tier 3 (5× power SOS) is strictly blocked for custom test numbers. Clear the option when done.
+- **With ADB:** Register a temporary test emergency number with `adb shell cmd phone emergency-number-test-mode -a <number>` and clear it afterward with `adb shell cmd phone emergency-number-test-mode -c`.
+
+## Credits & License
+
+- **Original project & idea:** Based on [gvoice-patches](https://github.com/abegumbo-ui/gvoice-patches) by **[abegumbo-ui](https://github.com/abegumbo-ui)**, who created the original Google Voice Morphe patches (`GmsCore support`, `Incoming call fix`, `Default phone app`, `Call recording`, and `Debug log`).
+- **Extensions & updates:** Maintained by **deltaxsingh** with **Google Gemini** (4-tier 911 emergency call override, zero-dependency Shizuku bridge, `MicroG keep-alive` watchdog for HyperOS/aggressive OEM ROMs, `app.morphe.googlevoice` package/log relabeling, and `2026.11.29.1036548152` support).
+- Licensed under the **GNU General Public License v3.0** — see [LICENSE](LICENSE) and [NOTICE](NOTICE).

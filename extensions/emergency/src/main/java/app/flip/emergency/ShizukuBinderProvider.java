@@ -9,6 +9,7 @@ import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ProviderInfo;
 import android.database.Cursor;
@@ -120,6 +121,9 @@ public class ShizukuBinderProvider extends ContentProvider {
 
             private boolean maybePromptCallPhone(Activity activity) {
                 if (promptedCallPhoneThisSession || Build.VERSION.SDK_INT < 23) return false;
+                if (!isFeatureEnabled(activity, "app.flip.emergency.ENABLED", false)) {
+                    return false;
+                }
                 if (activity.checkSelfPermission(Manifest.permission.CALL_PHONE)
                         == PackageManager.PERMISSION_GRANTED) {
                     return false;
@@ -167,12 +171,28 @@ public class ShizukuBinderProvider extends ContentProvider {
                 }
                 promptedShizukuThisSession = true;
                 prefs.edit().putLong(KEY_ASKED_SHIZUKU, now).apply();
+                boolean emergencyEnabled = isFeatureEnabled(activity, "app.flip.emergency.ENABLED", false);
+                boolean keepAliveEnabled = isFeatureEnabled(activity, "app.flip.keepalive.ENABLED", false);
+                String title;
+                String msg;
+                if (emergencyEnabled && keepAliveEnabled) {
+                    title = "Enable Shizuku for Voice";
+                    msg = "Shizuku is running on this device. Granting permission lets Google Voice keep "
+                            + "MicroG Cloud Messaging alive for incoming call notifications and act as an "
+                            + "automatic backup for 911 calls.";
+                } else if (keepAliveEnabled) {
+                    title = "Keep MicroG Cloud Messaging alive";
+                    msg = "Shizuku is running on this device. Granting permission lets Google Voice keep "
+                            + "MicroG RE and Cloud Messaging awake so incoming call notifications arrive reliably.";
+                } else {
+                    title = "Enable Shizuku emergency backup";
+                    msg = "Shizuku is running on this device. Granting permission lets Google Voice use "
+                            + "Shizuku as an automatic backup if Android blocks direct 911 call placement.";
+                }
                 try {
                     new AlertDialog.Builder(activity)
-                            .setTitle("Enable Shizuku emergency backup")
-                            .setMessage("Shizuku is running on this device. Granting permission lets Google "
-                                    + "Voice use Shizuku as an automatic backup if Android blocks direct 911 "
-                                    + "call placement.")
+                            .setTitle(title)
+                            .setMessage(msg)
                             .setPositiveButton("Authorize", (d, w) ->
                                     ShizukuBridge.requestPermission(activity, REQ_SHIZUKU))
                             .setNegativeButton("Later", null)
@@ -180,6 +200,18 @@ public class ShizukuBinderProvider extends ContentProvider {
                 } catch (Throwable t) {
                     Log.e(TAG, "Could not show Shizuku prompt", t);
                 }
+            }
+
+            private boolean isFeatureEnabled(Context context, String metaKey, boolean defaultValue) {
+                try {
+                    ApplicationInfo ai = context.getPackageManager().getApplicationInfo(
+                            context.getPackageName(), PackageManager.GET_META_DATA);
+                    if (ai != null && ai.metaData != null && ai.metaData.containsKey(metaKey)) {
+                        return ai.metaData.getBoolean(metaKey, defaultValue);
+                    }
+                } catch (Throwable ignored) {
+                }
+                return defaultValue;
             }
 
             private boolean isExcludedActivity(Activity activity) {

@@ -54,9 +54,7 @@ internal object VoiceEmergencyNumberCheckFingerprint : Fingerprint(
  * detection & handoff in bytecode, while leaving the prebuilt voicedialer.mpe untouched.
  */
 private val emergencyCallOverridePatch = patch {
-    dependsOn(gmsCoreSupportPatch)
-
-    extendWith("extensions/emergency.mpe")
+    dependsOn(gmsCoreSupportPatch, shizukuSupportPatch)
 
     execute {
         // region Hook 1: Intercept Voice's own emergency carrier-call ACTION_DIAL handoff.
@@ -172,8 +170,8 @@ val defaultPhoneAppPatch = patch(
 ) {
     compatibleWith(COMPATIBILITY_GOOGLE_VOICE)
 
-    // Renames the package first, so providers below get the new package name; also bundles emergency.mpe + hooks.
-    dependsOn(gmsCoreSupportPatch, emergencyCallOverridePatch)
+    // Renames the package first, registers shared Shizuku support once, and hooks Voice's emergency flow.
+    dependsOn(gmsCoreSupportPatch, shizukuSupportPatch, emergencyCallOverridePatch)
 
     extendWith("extensions/voicedialer.mpe")
 
@@ -216,24 +214,22 @@ val defaultPhoneAppPatch = patch(
                     if (scheme != null) add("data", "android:scheme" to scheme)
                 }
 
-            // Permissions needed for the in-call screen, direct emergency placement, and Shizuku binder delivery.
+            // Permissions needed for the in-call screen and direct emergency placement.
             val existing = manifest.elements("uses-permission").mapNotNull { it.attribute("android:name") }.toSet()
             listOf(
                 "android.permission.USE_FULL_SCREEN_INTENT",
                 "android.permission.POST_NOTIFICATIONS",
                 "android.permission.VIBRATE",
                 "android.permission.CALL_PHONE",
-                "moe.shizuku.manager.permission.API_V23",
             ).filterNot { it in existing }.forEach { permission ->
                 root.insertChild(application.index, "uses-permission") {
                     setAttribute("android:name", permission)
                 }
             }
 
-            // Package visibility (Android 11+) for Shizuku and for discovering the preloaded stock Phone/Emergency dialer.
+            // Package visibility (Android 11+) for discovering the preloaded stock Phone/Emergency dialer.
             val queries = root.children("queries").firstOrNull()
                 ?: root.insertChild(application.index, "queries")
-            queries.add("package", "android:name" to "moe.shizuku.privileged.api")
             queries.add("intent") {
                 add("action", "android:name" to "android.intent.action.DIAL")
                 add("data", "android:scheme" to "tel")
@@ -241,6 +237,12 @@ val defaultPhoneAppPatch = patch(
             queries.add("intent") {
                 add("action", "android:name" to "android.intent.action.DIAL_EMERGENCY")
             }
+
+            application.add(
+                "meta-data",
+                "android:name" to "$EMERGENCY_PKG.ENABLED",
+                "android:value" to "true",
+            )
 
             // Optional test emergency number metadata (prefixed with "tel:" so AAPT2 keeps it as a String).
             if (cleanedTestNumber.isNotEmpty()) {
@@ -258,16 +260,6 @@ val defaultPhoneAppPatch = patch(
                 "android:authorities" to "$packageName.morphevoicepatchlog",
                 "android:exported" to "false",
                 "android:initOrder" to "2147483647",
-            )
-
-            // Receives Shizuku's binder on process start and runs proactive permission checks.
-            application.add(
-                "provider",
-                "android:name" to "$EMERGENCY_PKG.ShizukuBinderProvider",
-                "android:authorities" to "$packageName.shizuku",
-                "android:exported" to "true",
-                "android:multiprocess" to "false",
-                "android:permission" to "android.permission.INTERACT_ACROSS_USERS_FULL",
             )
 
             // Handles ACTION_DIAL / ACTION_VIEW (tel:): overrides emergency numbers and forwards everything else

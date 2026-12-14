@@ -14,6 +14,8 @@ import android.util.Log;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 
 import moe.shizuku.api.BinderContainer;
@@ -62,6 +64,7 @@ public final class ShizukuBridge {
     private static final String KEY_PERMISSION_ALLOWED = "shizuku:request-permission-reply-allowed";
 
     private static final Object LOCK = new Object();
+    private static final List<Runnable> AUTHORIZED_LISTENERS = new CopyOnWriteArrayList<>();
     private static volatile IBinder serviceBinder;
     private static volatile int serverUid = -1;
     private static volatile int serverVersion = -1;
@@ -85,6 +88,9 @@ public final class ShizukuBridge {
                     permissionGranted = b.getBoolean(KEY_REPLY_GRANTED, false);
                     binderAttached = true;
                     Log.w(TAG, "Shizuku bound: uid=" + serverUid + " v" + serverVersion + " granted=" + permissionGranted);
+                    if (permissionGranted) {
+                        notifyAuthorizedListeners();
+                    }
                 }
                 return true;
             }
@@ -95,6 +101,9 @@ public final class ShizukuBridge {
                 boolean allowed = b != null && b.getBoolean(KEY_PERMISSION_ALLOWED, false);
                 permissionGranted = allowed;
                 Log.w(TAG, "Shizuku permission result req=" + requestCode + " allowed=" + allowed);
+                if (allowed) {
+                    notifyAuthorizedListeners();
+                }
                 return true;
             }
             return super.onTransact(code, data, reply, flags);
@@ -112,6 +121,32 @@ public final class ShizukuBridge {
             this.exitCode = exitCode;
             this.output = output;
         }
+    }
+
+    public static void addOnAuthorizedListener(Runnable listener) {
+        if (listener == null) return;
+        AUTHORIZED_LISTENERS.add(listener);
+        if (permissionGranted && getBinder() != null) {
+            dispatchListenerAsync(listener);
+        }
+    }
+
+    private static void notifyAuthorizedListeners() {
+        for (Runnable listener : AUTHORIZED_LISTENERS) {
+            dispatchListenerAsync(listener);
+        }
+    }
+
+    private static void dispatchListenerAsync(final Runnable listener) {
+        Thread t = new Thread(() -> {
+            try {
+                listener.run();
+            } catch (Throwable tr) {
+                Log.e(TAG, "Shizuku authorized listener failed", tr);
+            }
+        }, "MorpheShizukuHook");
+        t.setDaemon(true);
+        t.start();
     }
 
     private static void clearBinder() {

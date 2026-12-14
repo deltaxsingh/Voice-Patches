@@ -21,12 +21,14 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * Keeps MicroG RE (app.revanced.android.gms) and its Cloud Messaging (McsService) connection alive
  * on aggressive OEM ROMs (such as Xiaomi HyperOS) using Shizuku when running and authorized.
  *
- * Actions performed when Shizuku is available:
- *  1. Applies OS-level exemptions (appops RUN_IN_BACKGROUND / RUN_ANY_IN_BACKGROUND / WAKE_LOCK /
+ * Strictly scoped per-app ONLY (MicroG RE + patched Google Voice) — never disables global Doze,
+ * cached-app freezing, or battery management for other apps on the device:
+ *  1. Applies per-app OS exemptions (appops RUN_IN_BACKGROUND / RUN_ANY_IN_BACKGROUND / WAKE_LOCK /
  *     START_FOREGROUND, deviceidle Doze whitelist, and active standby bucket) to both MicroG RE and
  *     the patched Google Voice package, refreshed hourly.
- *  2. Optionally disables Android's cached_apps_freezer and Xiaomi HyperOS Greezer / sleep-network
- *     throttling flags (settings persist across reboots).
+ *  2. On Xiaomi/Redmi/POCO HyperOS devices, appends ONLY MicroG RE and patched Google Voice to
+ *     HyperOS's per-app memory-freeze, network-priority, and low-latency whitelists (preserving
+ *     any existing entries).
  *  3. Periodically wakes/nudges MicroG RE's McsService (CONNECT + HEARTBEAT, with TriggerReceiver
  *     RECONNECT fallback) so the Cloud Messaging push socket stays connected for incoming calls.
  */
@@ -38,7 +40,7 @@ public class MicroGKeepAlive extends ContentProvider {
 
     private static final String META_GMS_PACKAGE = "app.flip.keepalive.GMS_PACKAGE";
     private static final String META_INTERVAL_MINUTES = "app.flip.keepalive.INTERVAL_MINUTES";
-    private static final String META_FREEZER_TWEAKS = "app.flip.keepalive.FREEZER_TWEAKS";
+    private static final String META_HYPEROS_WHITELIST = "app.flip.keepalive.HYPEROS_WHITELIST";
 
     private static final String DEFAULT_GMS_PACKAGE = "app.revanced.android.gms";
     private static final int DEFAULT_INTERVAL_MINUTES = 3;
@@ -71,7 +73,7 @@ public class MicroGKeepAlive extends ContentProvider {
             if (initialized) return;
             initialized = true;
         }
-        Log.w(TAG, "MicroG keep-alive initialized (interval=" + getIntervalMinutes(appContext) + "m)");
+        Log.w(TAG, "MicroG keep-alive initialized (per-app only, interval=" + getIntervalMinutes(appContext) + "m)");
         scheduleNextTick(appContext);
         ShizukuBridge.addOnAuthorizedListener(() -> runTick(appContext, true));
     }
@@ -125,7 +127,7 @@ public class MicroGKeepAlive extends ContentProvider {
             long now = SystemClock.elapsedRealtime();
             if (forceExemptions || lastExemptionsAppliedMs == 0
                     || (now - lastExemptionsAppliedMs) >= EXEMPTION_REFRESH_MS) {
-                applyExemptions(ctx, gmsPkg, selfPkg, isFreezerTweaksEnabled(ctx));
+                applyPerAppExemptions(ctx, gmsPkg, selfPkg, isHyperOsWhitelistEnabled(ctx));
                 lastExemptionsAppliedMs = now;
             }
 
@@ -137,18 +139,25 @@ public class MicroGKeepAlive extends ContentProvider {
         }
     }
 
-    private static void applyExemptions(Context ctx, String gmsPkg, String selfPkg, boolean freezerTweaks) {
+    private static void applyPerAppExemptions(Context ctx, String gmsPkg, String selfPkg, boolean hyperOsWhitelist) {
         StringBuilder script = new StringBuilder();
         appendPkgExemptions(script, gmsPkg);
         appendPkgExemptions(script, selfPkg);
 
-        if (freezerTweaks) {
-            script.append("settings put global cached_apps_freezer disabled 2>/dev/null; ");
-            if (isXiaomiDevice()) {
-                script.append("settings put system cloud_greezer_enable false 2>/dev/null; ");
-                script.append("settings put system cloud_sleepmode_networkpolicy_enabled off 2>/dev/null; ");
-                script.append("settings put system cloud_memFreeze_control 0 2>/dev/null; ");
-            }
+        if (hyperOsWhitelist && isXiaomiDevice()) {
+            // Strictly per-app HyperOS whitelists — preserves any existing entries and never disables
+            // battery management, freezer, or network throttling globally for other apps.
+            script.append("add_wl() { ")
+                    .append("cur=$(settings get system \"$1\" 2>/dev/null); ")
+                    .append("[ \"$cur\" = \"null\" ] && cur=\"\"; ")
+                    .append("for p in \"$2\" \"$3\"; do ")
+                    .append("case \",$cur,\" in *,\"$p\",*) ;; *) cur=\"${cur:+$cur,}$p\" ;; esac; ")
+                    .append("done; ")
+                    .append("settings put system \"$1\" \"$cur\" 2>/dev/null; ")
+                    .append("}; ")
+                    .append("add_wl cloud_memory_freeze_whitelist ").append(gmsPkg).append(' ').append(selfPkg).append("; ")
+                    .append("add_wl cloud_network_priority_whitelist ").append(gmsPkg).append(' ').append(selfPkg).append("; ")
+                    .append("add_wl cloud_lowlatency_whitelist ").append(gmsPkg).append(' ').append(selfPkg).append("; ");
         }
         script.append("true");
 
@@ -156,8 +165,8 @@ public class MicroGKeepAlive extends ContentProvider {
                 ctx,
                 new String[]{"sh", "-c", script.toString()},
                 CMD_TIMEOUT_MS);
-        Log.w(TAG, "Applied OS exemptions (gms=" + gmsPkg + ", self=" + selfPkg
-                + ", freezerTweaks=" + freezerTweaks + ", xiaomi=" + isXiaomiDevice()
+        Log.w(TAG, "Applied per-app exemptions (gms=" + gmsPkg + ", self=" + selfPkg
+                + ", hyperOsWhitelist=" + (hyperOsWhitelist && isXiaomiDevice())
                 + ") exit=" + res.exitCode + (res.output.isEmpty() ? "" : " out=" + res.output));
     }
 
@@ -167,6 +176,7 @@ public class MicroGKeepAlive extends ContentProvider {
         sb.append("cmd appops set ").append(pkg).append(" WAKE_LOCK allow 2>/dev/null; ");
         sb.append("cmd appops set ").append(pkg).append(" START_FOREGROUND allow 2>/dev/null; ");
         sb.append("dumpsys deviceidle whitelist +").append(pkg).append(" >/dev/null 2>&1; ");
+        sb.append("cmd deviceidle except-idle-whitelist +").append(pkg).append(" >/dev/null 2>&1; ");
         sb.append("am set-standby-bucket ").append(pkg).append(" active 2>/dev/null; ");
     }
 
@@ -224,12 +234,12 @@ public class MicroGKeepAlive extends ContentProvider {
         return DEFAULT_INTERVAL_MINUTES;
     }
 
-    private static boolean isFreezerTweaksEnabled(Context ctx) {
+    private static boolean isHyperOsWhitelistEnabled(Context ctx) {
         try {
             ApplicationInfo ai = ctx.getPackageManager().getApplicationInfo(
                     ctx.getPackageName(), PackageManager.GET_META_DATA);
-            if (ai != null && ai.metaData != null && ai.metaData.containsKey(META_FREEZER_TWEAKS)) {
-                return ai.metaData.getBoolean(META_FREEZER_TWEAKS, true);
+            if (ai != null && ai.metaData != null && ai.metaData.containsKey(META_HYPEROS_WHITELIST)) {
+                return ai.metaData.getBoolean(META_HYPEROS_WHITELIST, true);
             }
         } catch (Throwable ignored) {
         }

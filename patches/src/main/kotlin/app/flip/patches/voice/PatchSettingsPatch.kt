@@ -15,8 +15,8 @@ private const val EMERGENCY_PKG = "app.flip.emergency"
 val patchSettingsPatch = patch(
     name = "Patch settings",
     description = "Adds an in-app Patch settings menu (accessible inside Voice Settings and by long-pressing " +
-        "the Voice app icon) to live-toggle patch features, set or clear a test emergency number, manage " +
-        "permissions, and start/stop Debug logging without repatching.",
+        "the Voice app icon) to configure a test emergency number, manage MicroG RE keep-alive (including " +
+        "full revert), toggle incoming call fix / call recording / Debug log live, and check permissions.",
 ) {
     compatibleWith(COMPATIBILITY_GOOGLE_VOICE)
 

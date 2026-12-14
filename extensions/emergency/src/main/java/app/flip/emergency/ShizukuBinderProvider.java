@@ -186,10 +186,10 @@ public class ShizukuBinderProvider extends ContentProvider {
                 if (emergencyActive && keepAliveActive) {
                     title = "Enable Shizuku for Voice";
                     msg = "Shizuku is running on this device. Granting permission lets Google Voice keep "
-                            + "MicroG Cloud Messaging alive for incoming call notifications and act as an "
+                            + "MicroG RE Cloud Messaging alive for incoming call notifications and act as an "
                             + "automatic backup for 911 calls.";
                 } else if (keepAliveActive) {
-                    title = "Keep MicroG Cloud Messaging alive";
+                    title = "Keep MicroG RE Cloud Messaging alive";
                     msg = "Shizuku is running on this device. Granting permission lets Google Voice keep "
                             + "MicroG RE and Cloud Messaging awake so incoming call notifications arrive reliably.";
                 } else {

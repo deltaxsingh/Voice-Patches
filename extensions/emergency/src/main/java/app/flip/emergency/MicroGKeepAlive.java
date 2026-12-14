@@ -46,6 +46,16 @@ public class MicroGKeepAlive extends ContentProvider {
 
     private static final AtomicBoolean TICK_IN_PROGRESS = new AtomicBoolean(false);
 
+    public static final class RevertResult {
+        public final boolean success;
+        public final String message;
+
+        public RevertResult(boolean success, String message) {
+            this.success = success;
+            this.message = message;
+        }
+    }
+
     @Override
     public boolean onCreate() {
         Context ctx = getContext();
@@ -64,7 +74,7 @@ public class MicroGKeepAlive extends ContentProvider {
             if (initialized) return;
             initialized = true;
         }
-        Log.w(TAG, "MicroG keep-alive initialized (per-app only, enabled="
+        Log.w(TAG, "MicroG RE keep-alive initialized (per-app only, enabled="
                 + PatchSettings.isKeepAliveEnabled(appContext)
                 + ", interval=" + PatchSettings.getKeepAliveIntervalMinutes(appContext) + "m)");
         if (PatchSettings.isKeepAliveEnabled(appContext)) {
@@ -84,8 +94,8 @@ public class MicroGKeepAlive extends ContentProvider {
         final Context ctx = context.getApplicationContext() != null ? context.getApplicationContext() : context;
         if (!PatchSettings.isKeepAliveEnabled(ctx)) {
             cancelScheduledTick(ctx);
-            PatchSettings.recordKeepAliveStatus(ctx, "Disabled");
-            Log.w(TAG, "MicroG keep-alive disabled in Patch settings");
+            PatchSettings.recordKeepAliveStatus(ctx, "Disabled (heartbeat paused)");
+            Log.w(TAG, "MicroG RE keep-alive disabled in Patch settings");
             return;
         }
         scheduleNextTick(ctx);
@@ -189,17 +199,102 @@ public class MicroGKeepAlive extends ContentProvider {
 
             boolean nudged = nudgeMicroGCloudMessaging(ctx, gmsPkg);
             String status = (appliedExemptions ? "Exemptions refreshed; " : "")
-                    + (nudged ? "MicroG MCS nudged" : "MCS nudge returned error (check logs)");
+                    + (nudged ? "MicroG RE MCS nudged" : "MCS nudge returned error (check logs)");
             PatchSettings.recordKeepAliveStatus(ctx, status);
             return status;
         } catch (Throwable t) {
-            Log.e(TAG, "MicroG keep-alive tick failed", t);
+            Log.e(TAG, "MicroG RE keep-alive tick failed", t);
             String msg = "Failed: " + t.getMessage();
             PatchSettings.recordKeepAliveStatus(ctx, msg);
             return msg;
         } finally {
             TICK_IN_PROGRESS.set(false);
         }
+    }
+
+    /**
+     * Reverts every OS and HyperOS per-app exemption previously applied by MicroG RE keep-alive
+     * for MicroG RE and patched Google Voice ONLY (preserving all other apps' settings), cancels
+     * scheduled heartbeats, and disables keep-alive. Intended for battery-drain testing or clean rollback.
+     */
+    public static RevertResult revertAllExemptions(Context context) {
+        if (context == null) {
+            return new RevertResult(false, "Context unavailable");
+        }
+        Context ctx = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        if (!ShizukuBridge.isRunning(ctx)) {
+            return new RevertResult(false, "Shizuku is not running. Start Shizuku to revert OS/HyperOS exemptions.");
+        }
+        if (!ShizukuBridge.isAuthorized(ctx)) {
+            return new RevertResult(false, "Shizuku is not authorized. Grant Shizuku permission first to revert exemptions.");
+        }
+
+        String gmsPkg = sanitizePackage(PatchSettings.getGmsPackage(ctx));
+        String selfPkg = sanitizePackage(ctx.getPackageName());
+        if (gmsPkg.isEmpty() || selfPkg.isEmpty()) {
+            return new RevertResult(false, "Invalid package name");
+        }
+
+        // Disable keep-alive and cancel pending alarm before reverting OS state so no tick races us.
+        PatchSettings.setKeepAliveEnabled(ctx, false);
+        cancelScheduledTick(ctx);
+        lastExemptionsAppliedMs = 0L;
+
+        StringBuilder script = new StringBuilder();
+        appendPkgRevert(script, gmsPkg);
+        appendPkgRevert(script, selfPkg);
+
+        if (PatchSettings.isXiaomiDevice()) {
+            // Remove ONLY gmsPkg and selfPkg from HyperOS per-app whitelists, preserving all other apps.
+            script.append("rm_wl() { ")
+                    .append("cur=$(settings get system \"$1\" 2>/dev/null); ")
+                    .append("[ -z \"$cur\" ] || [ \"$cur\" = \"null\" ] && return 0; ")
+                    .append("out=\"\"; OLDIFS=\"$IFS\"; IFS=,; ")
+                    .append("for item in $cur; do ")
+                    .append("[ -z \"$item\" ] && continue; ")
+                    .append("[ \"$item\" = \"$2\" ] && continue; ")
+                    .append("[ \"$item\" = \"$3\" ] && continue; ")
+                    .append("out=\"${out:+$out,}$item\"; ")
+                    .append("done; IFS=\"$OLDIFS\"; ")
+                    .append("if [ -z \"$out\" ]; then ")
+                    .append("settings delete system \"$1\" 2>/dev/null; ")
+                    .append("else ")
+                    .append("settings put system \"$1\" \"$out\" 2>/dev/null; ")
+                    .append("fi; ")
+                    .append("}; ")
+                    .append("rm_wl cloud_memory_freeze_whitelist ").append(gmsPkg).append(' ').append(selfPkg).append("; ")
+                    .append("rm_wl cloud_network_priority_whitelist ").append(gmsPkg).append(' ').append(selfPkg).append("; ")
+                    .append("rm_wl cloud_lowlatency_whitelist ").append(gmsPkg).append(' ').append(selfPkg).append("; ");
+        }
+        script.append("true");
+
+        ShizukuBridge.ExecResult res = ShizukuBridge.exec(
+                ctx,
+                new String[]{"sh", "-c", script.toString()},
+                CMD_TIMEOUT_MS);
+        Log.w(TAG, "Reverted per-app exemptions (gms=" + gmsPkg + ", self=" + selfPkg
+                + ", hyperOs=" + PatchSettings.isXiaomiDevice()
+                + ") exit=" + res.exitCode + (res.output.isEmpty() ? "" : " out=" + res.output));
+
+        if (res.exitCode == 0) {
+            String msg = "Reverted — per-app Doze, appops, standby & HyperOS whitelists cleared; keep-alive off";
+            PatchSettings.recordKeepAliveStatus(ctx, msg);
+            return new RevertResult(true, msg);
+        }
+        String err = "Revert command exited with code " + res.exitCode
+                + (res.output.isEmpty() ? "" : ": " + res.output);
+        PatchSettings.recordKeepAliveStatus(ctx, err);
+        return new RevertResult(false, err);
+    }
+
+    private static void appendPkgRevert(StringBuilder sb, String pkg) {
+        sb.append("cmd appops set ").append(pkg).append(" RUN_IN_BACKGROUND default 2>/dev/null; ");
+        sb.append("cmd appops set ").append(pkg).append(" RUN_ANY_IN_BACKGROUND default 2>/dev/null; ");
+        sb.append("cmd appops set ").append(pkg).append(" WAKE_LOCK default 2>/dev/null; ");
+        sb.append("cmd appops set ").append(pkg).append(" START_FOREGROUND default 2>/dev/null; ");
+        sb.append("dumpsys deviceidle whitelist -").append(pkg).append(" >/dev/null 2>&1; ");
+        sb.append("cmd deviceidle except-idle-whitelist -").append(pkg).append(" >/dev/null 2>&1; ");
+        sb.append("am set-standby-bucket ").append(pkg).append(" working_set 2>/dev/null; ");
     }
 
     private static void applyPerAppExemptions(Context ctx, String gmsPkg, String selfPkg, boolean hyperOsWhitelist) {

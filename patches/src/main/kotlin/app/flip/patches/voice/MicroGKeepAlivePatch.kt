@@ -15,10 +15,11 @@ private const val EMERGENCY_PKG = "app.flip.emergency"
  */
 @Suppress("unused")
 val microGKeepAlivePatch = patch(
-    name = "MicroG keep-alive",
+    name = "MicroG RE keep-alive",
     description = "Uses Shizuku (when running and authorized) to apply strictly per-app Doze, background, " +
         "standby-bucket, and HyperOS memory/network whitelist exemptions to MicroG RE and Google Voice only, " +
-        "and periodically nudges MicroG RE Cloud Messaging so incoming call notifications stay reliable.",
+        "and periodically nudges MicroG RE Cloud Messaging so incoming call notifications stay reliable. " +
+        "Can be reverted completely from Patch settings.",
 ) {
     compatibleWith(COMPATIBILITY_GOOGLE_VOICE)
 

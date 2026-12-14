@@ -62,6 +62,7 @@ public final class PatchSettings {
     // Manifest metadata keys
     static final String META_PATCH_SETTINGS_ENABLED = "app.flip.patchsettings.ENABLED";
     static final String META_EMERGENCY_ENABLED = "app.flip.emergency.ENABLED";
+    static final String META_EMERGENCY_DEV_CONTROLS = "app.flip.emergency.DEV_TIER_CONTROLS";
     static final String META_EMERGENCY_TEST_NUMBER = "app.flip.emergency.TEST_NUMBER";
     static final String META_KEEPALIVE_ENABLED = "app.flip.keepalive.ENABLED";
     static final String META_KEEPALIVE_GMS_PACKAGE = "app.flip.keepalive.GMS_PACKAGE";
@@ -90,6 +91,10 @@ public final class PatchSettings {
 
     public static boolean isEmergencyPatchInstalled(Context context) {
         return getMetaBoolean(context, META_EMERGENCY_ENABLED, false);
+    }
+
+    public static boolean isEmergencyDevControlsInstalled(Context context) {
+        return getMetaBoolean(context, META_EMERGENCY_DEV_CONTROLS, false);
     }
 
     public static boolean isKeepAlivePatchInstalled(Context context) {
@@ -122,38 +127,42 @@ public final class PatchSettings {
     // region Emergency settings.
 
     public static boolean isEmergencyEnabled(Context context) {
-        if (context == null) return true;
+        if (context == null || !isEmergencyDevControlsInstalled(context)) return true;
         return prefs(context).getBoolean(KEY_EMERGENCY_ENABLED, true);
     }
 
     public static void setEmergencyEnabled(Context context, boolean enabled) {
+        if (!isEmergencyDevControlsInstalled(context)) return;
         prefs(context).edit().putBoolean(KEY_EMERGENCY_ENABLED, enabled).apply();
     }
 
     public static boolean isEmergencyTier1Enabled(Context context) {
-        if (context == null) return true;
+        if (context == null || !isEmergencyDevControlsInstalled(context)) return true;
         return prefs(context).getBoolean(KEY_EMERGENCY_TIER1, true);
     }
 
     public static void setEmergencyTier1Enabled(Context context, boolean enabled) {
+        if (!isEmergencyDevControlsInstalled(context)) return;
         prefs(context).edit().putBoolean(KEY_EMERGENCY_TIER1, enabled).apply();
     }
 
     public static boolean isEmergencyTier2Enabled(Context context) {
-        if (context == null) return true;
+        if (context == null || !isEmergencyDevControlsInstalled(context)) return true;
         return prefs(context).getBoolean(KEY_EMERGENCY_TIER2, true);
     }
 
     public static void setEmergencyTier2Enabled(Context context, boolean enabled) {
+        if (!isEmergencyDevControlsInstalled(context)) return;
         prefs(context).edit().putBoolean(KEY_EMERGENCY_TIER2, enabled).apply();
     }
 
     public static boolean isEmergencyTier3Enabled(Context context) {
-        if (context == null) return true;
+        if (context == null || !isEmergencyDevControlsInstalled(context)) return true;
         return prefs(context).getBoolean(KEY_EMERGENCY_TIER3, true);
     }
 
     public static void setEmergencyTier3Enabled(Context context, boolean enabled) {
+        if (!isEmergencyDevControlsInstalled(context)) return;
         prefs(context).edit().putBoolean(KEY_EMERGENCY_TIER3, enabled).apply();
     }
 

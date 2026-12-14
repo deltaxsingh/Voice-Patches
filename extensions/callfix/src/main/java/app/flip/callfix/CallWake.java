@@ -149,7 +149,7 @@ public class CallWake extends ContentProvider {
                 try {
                     new AlertDialog.Builder(activity)
                             .setTitle("Let calls ring")
-                            .setMessage("Incoming calls need \"Appear on top\" for this app, because MicroG can't wake "
+                            .setMessage("Incoming calls need \"Appear on top\" for this app, because MicroG RE can't wake "
                                     + "the app for calls the way Google Play Services does. Turn it on on the next screen.")
                             .setPositiveButton("Open setting", (d, w) -> {
                                 try {

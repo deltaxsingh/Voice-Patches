@@ -50,6 +50,10 @@ public class PatchSettingsActivity extends Activity {
     private static final int REQ_CALL_PHONE = 9201;
     private static final int REQ_SHIZUKU = 9202;
     private static final int REQ_ROLE_DIALER = 9203;
+    private static final int REQ_NOTIFICATIONS = 9204;
+    private static final int REQ_RECORD_AUDIO = 9205;
+    private static final int REQ_READ_CONTACTS = 9206;
+    private static final int REQ_STORAGE = 9207;
 
     private static final int[] INTERVAL_PRESETS = {1, 2, 3, 5, 10, 15, 30, 60};
 
@@ -61,6 +65,7 @@ public class PatchSettingsActivity extends Activity {
     private int colorBg;
     private int colorCard;
     private int colorCardStroke;
+    private int colorSubCard;
     private int colorTextPrimary;
     private int colorTextSecondary;
     private int colorAccent;
@@ -71,10 +76,13 @@ public class PatchSettingsActivity extends Activity {
     private int colorOkText;
     private int colorWarnBg;
     private int colorWarnText;
+    private int colorDangerBg;
+    private int colorDangerText;
     private int colorDivider;
     private int colorInputBg;
 
     // Live UI references updated on refresh()
+    private TextView tvEmergencyActiveBadge;
     private Switch swEmergencyMaster;
     private Switch swEmergencyTier1;
     private Switch swEmergencyTier2;
@@ -88,6 +96,7 @@ public class PatchSettingsActivity extends Activity {
     private TextView tvKeepAliveInterval;
     private TextView tvKeepAliveLast;
     private Button btnRunKeepAlive;
+    private Button btnRevertKeepAlive;
 
     private Switch swCallWake;
     private Switch swCallRecord;
@@ -101,6 +110,10 @@ public class PatchSettingsActivity extends Activity {
     private Button btnPermCall;
     private TextView tvPermOverlayBadge;
     private Button btnPermOverlay;
+    private TextView tvPermNotifBadge;
+    private Button btnPermNotif;
+    private TextView tvPermMicBadge;
+    private Button btnPermMic;
     private TextView tvPermShizukuBadge;
     private Button btnPermShizuku;
     private TextView tvPermMicroGBadge;
@@ -162,6 +175,7 @@ public class PatchSettingsActivity extends Activity {
             colorBg = 0xFF121316;
             colorCard = 0xFF1E2025;
             colorCardStroke = 0xFF2E323A;
+            colorSubCard = 0xFF17191E;
             colorTextPrimary = 0xFFE8EAED;
             colorTextSecondary = 0xFF9AA0A6;
             colorAccent = 0xFF8AB4F8;
@@ -172,12 +186,15 @@ public class PatchSettingsActivity extends Activity {
             colorOkText = 0xFF81C995;
             colorWarnBg = 0xFF3E2D16;
             colorWarnText = 0xFFFDD663;
+            colorDangerBg = 0xFF3F1D21;
+            colorDangerText = 0xFFF28B82;
             colorDivider = 0xFF2C2F36;
             colorInputBg = 0xFF16181D;
         } else {
             colorBg = 0xFFF5F6FA;
             colorCard = 0xFFFFFFFF;
             colorCardStroke = 0xFFE0E3EB;
+            colorSubCard = 0xFFF7F9FC;
             colorTextPrimary = 0xFF1F1F1F;
             colorTextSecondary = 0xFF5F6368;
             colorAccent = 0xFF1A73E8;
@@ -188,6 +205,8 @@ public class PatchSettingsActivity extends Activity {
             colorOkText = 0xFF137333;
             colorWarnBg = 0xFFFEF7E0;
             colorWarnText = 0xFFB06000;
+            colorDangerBg = 0xFFFCE8E6;
+            colorDangerText = 0xFFC5221F;
             colorDivider = 0xFFE8EAED;
             colorInputBg = 0xFFF1F3F4;
         }
@@ -253,9 +272,8 @@ public class PatchSettingsActivity extends Activity {
 
         LinearLayout titleCol = new LinearLayout(this);
         titleCol.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        titleCol.setLayoutParams(titleLp);
+        titleCol.setLayoutParams(new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         TextView title = new TextView(this);
         title.setText("Patch settings");
@@ -264,8 +282,9 @@ public class PatchSettingsActivity extends Activity {
         title.setTextColor(colorTextPrimary);
         titleCol.addView(title);
 
+        String ver = getAppVersionName(getPackageName());
         TextView subtitle = new TextView(this);
-        subtitle.setText(getPackageName() + " \u2022 v" + getAppVersionName(getPackageName()));
+        subtitle.setText(getPackageName() + (ver != null ? (" \u2022 v" + ver) : ""));
         subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         subtitle.setTextColor(colorTextSecondary);
         titleCol.addView(subtitle);
@@ -319,42 +338,143 @@ public class PatchSettingsActivity extends Activity {
             return card;
         }
 
-        swEmergencyMaster = addSwitchRow(card,
-                "Emergency override enabled",
-                "Intercepts 911 and your test number so calls go directly over cellular instead of looping to Voice.",
-                (btn, checked) -> {
-                    if (suppressListeners) return;
-                    PatchSettings.setEmergencyEnabled(this, checked);
-                    updateEmergencySubStates();
-                });
+        // Prominent always-on status header
+        LinearLayout statusRow = new LinearLayout(this);
+        statusRow.setOrientation(LinearLayout.HORIZONTAL);
+        statusRow.setGravity(Gravity.CENTER_VERTICAL);
+        statusRow.setPadding(0, dp(2), 0, dp(8));
 
-        card.addView(buildDivider());
+        TextView statusTitle = new TextView(this);
+        statusTitle.setText("Emergency call protection");
+        statusTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f);
+        statusTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        statusTitle.setTextColor(colorTextPrimary);
+        statusTitle.setLayoutParams(new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        statusRow.addView(statusTitle);
 
-        swEmergencyTier1 = addSwitchRow(card,
-                "Tier 1: Direct carrier call",
-                "Uses TelecomManager.placeCall() directly when Voice is the default phone app with Phone permission.",
-                (btn, checked) -> {
-                    if (suppressListeners) return;
-                    PatchSettings.setEmergencyTier1Enabled(this, checked);
-                });
+        tvEmergencyActiveBadge = new TextView(this);
+        tvEmergencyActiveBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        tvEmergencyActiveBadge.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        tvEmergencyActiveBadge.setPadding(dp(10), dp(4), dp(10), dp(4));
+        styleBadge(tvEmergencyActiveBadge, "ALWAYS ON", true);
+        statusRow.addView(tvEmergencyActiveBadge);
+        card.addView(statusRow);
 
-        swEmergencyTier2 = addSwitchRow(card,
-                "Tier 2: Shizuku privileged call",
-                "Backup via Shizuku CALL_PRIVILEGED / CALL_EMERGENCY if Tier 1 is skipped or blocked.",
-                (btn, checked) -> {
-                    if (suppressListeners) return;
-                    PatchSettings.setEmergencyTier2Enabled(this, checked);
-                });
+        // Escalation chain summary box (all 4 tiers clearly explained, Tier 4 highlighted)
+        LinearLayout chainBox = new LinearLayout(this);
+        chainBox.setOrientation(LinearLayout.VERTICAL);
+        chainBox.setPadding(dp(12), dp(10), dp(12), dp(10));
+        GradientDrawable chainBg = new GradientDrawable();
+        chainBg.setColor(colorSubCard);
+        chainBg.setCornerRadius(dp(12));
+        chainBg.setStroke(dp(1), colorCardStroke);
+        chainBox.setBackground(chainBg);
 
-        swEmergencyTier3 = addSwitchRow(card,
-                "Tier 3: Shizuku 5\u00d7 power SOS",
-                "Last-resort backup for real emergency numbers only. Never triggers for custom test numbers.",
-                (btn, checked) -> {
-                    if (suppressListeners) return;
-                    PatchSettings.setEmergencyTier3Enabled(this, checked);
-                });
+        LinearLayout.LayoutParams chainLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        chainLp.bottomMargin = dp(8);
+        chainBox.setLayoutParams(chainLp);
 
-        card.addView(createNote("Tier 4 (preloaded stock system dialer) always stays active as the final safety fallback."));
+        addTierInfoLine(chainBox, "Tier 1 \u2014 Direct carrier call",
+                "TelecomManager.placeCall() using Default Phone App + Phone permission.", false);
+        addTierInfoLine(chainBox, "Tier 2 \u2014 Shizuku privileged call",
+                "Automatic backup via Shizuku CALL_PRIVILEGED / CALL_EMERGENCY.", false);
+        addTierInfoLine(chainBox, "Tier 3 \u2014 Shizuku 5\u00d7 power SOS",
+                "Real emergency numbers only (never triggers for custom test numbers).", false);
+
+        // Prominent Tier 4 highlight box
+        LinearLayout tier4Box = new LinearLayout(this);
+        tier4Box.setOrientation(LinearLayout.VERTICAL);
+        tier4Box.setPadding(dp(10), dp(8), dp(10), dp(8));
+        GradientDrawable t4Bg = new GradientDrawable();
+        t4Bg.setColor(colorOkBg);
+        t4Bg.setCornerRadius(dp(10));
+        tier4Box.setBackground(t4Bg);
+        LinearLayout.LayoutParams t4Lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        t4Lp.topMargin = dp(6);
+        tier4Box.setLayoutParams(t4Lp);
+
+        TextView t4Title = new TextView(this);
+        t4Title.setText("Tier 4 \u2014 Stock system Phone / Emergency dialer (ALWAYS ACTIVE)");
+        t4Title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        t4Title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        t4Title.setTextColor(colorOkText);
+        tier4Box.addView(t4Title);
+
+        TextView t4Desc = new TextView(this);
+        t4Desc.setText("Always enabled as the final fallback \u2014 works without Shizuku and after reboot so 911 can never loop back into Voice.");
+        t4Desc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        t4Desc.setTextColor(colorOkText);
+        t4Desc.setPadding(0, dp(2), 0, 0);
+        tier4Box.addView(t4Desc);
+
+        chainBox.addView(tier4Box);
+        card.addView(chainBox);
+
+        // Optional Developer Testing Controls (ONLY shown when Developer: Emergency tier controls patch is included)
+        if (PatchSettings.isEmergencyDevControlsInstalled(this)) {
+            card.addView(buildDivider());
+
+            TextView devBanner = new TextView(this);
+            devBanner.setText("DEVELOPER TESTING CONTROLS \u2014 Keep all tiers ON for normal daily use.");
+            devBanner.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            devBanner.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            devBanner.setTextColor(colorWarnText);
+            devBanner.setPadding(dp(10), dp(7), dp(10), dp(7));
+            GradientDrawable warnBg = new GradientDrawable();
+            warnBg.setColor(colorWarnBg);
+            warnBg.setCornerRadius(dp(10));
+            devBanner.setBackground(warnBg);
+            LinearLayout.LayoutParams dbLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            dbLp.topMargin = dp(4);
+            dbLp.bottomMargin = dp(4);
+            devBanner.setLayoutParams(dbLp);
+            card.addView(devBanner);
+
+            swEmergencyMaster = addSwitchRow(card,
+                    "Emergency override enabled (dev)",
+                    "Master switch unlocked by the Developer testing patch. Tier 4 still opens the stock dialer safely if off.",
+                    (btn, checked) -> {
+                        if (suppressListeners) return;
+                        PatchSettings.setEmergencyEnabled(this, checked);
+                        updateEmergencySubStates();
+                        refreshEmergencyBadge();
+                    });
+
+            swEmergencyTier1 = addSwitchRow(card,
+                    "Tier 1: Direct carrier call (dev)",
+                    "TelecomManager.placeCall() using Default Phone App + CALL_PHONE.",
+                    (btn, checked) -> {
+                        if (suppressListeners) return;
+                        PatchSettings.setEmergencyTier1Enabled(this, checked);
+                        refreshEmergencyBadge();
+                        if (checked) checkTier1PermissionsPrompt();
+                    });
+
+            swEmergencyTier2 = addSwitchRow(card,
+                    "Tier 2: Shizuku privileged call (dev)",
+                    "Shizuku CALL_PRIVILEGED / CALL_EMERGENCY.",
+                    (btn, checked) -> {
+                        if (suppressListeners) return;
+                        PatchSettings.setEmergencyTier2Enabled(this, checked);
+                        refreshEmergencyBadge();
+                        if (checked) checkShizukuPrompt("Tier 2 Shizuku emergency backup");
+                    });
+
+            swEmergencyTier3 = addSwitchRow(card,
+                    "Tier 3: Shizuku 5\u00d7 power SOS (dev)",
+                    "Real emergency numbers only. Never triggers for custom test numbers.",
+                    (btn, checked) -> {
+                        if (suppressListeners) return;
+                        PatchSettings.setEmergencyTier3Enabled(this, checked);
+                        refreshEmergencyBadge();
+                        if (checked) checkShizukuPrompt("Tier 3 Emergency SOS backup");
+                    });
+        }
+
         card.addView(buildDivider());
 
         // Live test emergency number editor
@@ -402,9 +522,8 @@ public class PatchSettingsActivity extends Activity {
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         b1.rightMargin = dp(8);
         saveBtn.setLayoutParams(b1);
-        LinearLayout.LayoutParams b2 = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        clearBtn.setLayoutParams(b2);
+        clearBtn.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         btnRow.addView(saveBtn);
         btnRow.addView(clearBtn);
         card.addView(btnRow);
@@ -417,15 +536,31 @@ public class PatchSettingsActivity extends Activity {
         return card;
     }
 
+    private void addTierInfoLine(LinearLayout parent, String title, String subtitle, boolean isLast) {
+        TextView t = new TextView(this);
+        t.setText(title);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        t.setTextColor(colorTextPrimary);
+        parent.addView(t);
+
+        TextView s = new TextView(this);
+        s.setText(subtitle);
+        s.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        s.setTextColor(colorTextSecondary);
+        s.setPadding(0, dp(1), 0, isLast ? 0 : dp(6));
+        parent.addView(s);
+    }
+
     private View buildKeepAliveCard() {
-        LinearLayout card = createCard("MicroG Keep-Alive (Per-App)");
+        LinearLayout card = createCard("MicroG RE Keep-Alive (Per-App)");
         if (!PatchSettings.isKeepAlivePatchInstalled(this)) {
-            card.addView(createNote("MicroG keep-alive patch is not installed in this build."));
+            card.addView(createNote("MicroG RE keep-alive patch is not installed in this build."));
             return card;
         }
 
         swKeepAliveMaster = addSwitchRow(card,
-                "Keep MicroG Cloud Messaging alive",
+                "Keep MicroG RE Cloud Messaging alive",
                 "Uses Shizuku to keep only MicroG RE and patched Voice exempt from background freezing and periodically nudges MCS.",
                 (btn, checked) -> {
                     if (suppressListeners) return;
@@ -433,6 +568,9 @@ public class PatchSettingsActivity extends Activity {
                     MicroGKeepAlive.onSettingsChanged(this);
                     updateKeepAliveSubStates();
                     mainHandler.postDelayed(this::refreshKeepAliveStatus, 800);
+                    if (checked) {
+                        checkShizukuPrompt("MicroG RE keep-alive");
+                    }
                 });
 
         card.addView(buildDivider());
@@ -448,6 +586,9 @@ public class PatchSettingsActivity extends Activity {
                     if (PatchSettings.isKeepAliveEnabled(this)) {
                         MicroGKeepAlive.onSettingsChanged(this);
                     }
+                    if (checked) {
+                        checkShizukuPrompt("HyperOS per-app whitelist");
+                    }
                 });
 
         // Heartbeat interval row
@@ -462,7 +603,7 @@ public class PatchSettingsActivity extends Activity {
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         TextView intervalLabel = new TextView(this);
-        intervalLabel.setText("Heartbeat interval");
+        intervalLabel.setText("MicroG RE heartbeat interval");
         intervalLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
         intervalLabel.setTextColor(colorTextPrimary);
         intervalTextCol.addView(intervalLabel);
@@ -482,13 +623,23 @@ public class PatchSettingsActivity extends Activity {
         tvKeepAliveLast = createStatusLine();
         card.addView(tvKeepAliveLast);
 
-        btnRunKeepAlive = createActionButton("Run keep-alive now", true);
+        btnRunKeepAlive = createActionButton("Run MicroG RE keep-alive now", true);
         LinearLayout.LayoutParams runLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         runLp.topMargin = dp(8);
         btnRunKeepAlive.setLayoutParams(runLp);
         btnRunKeepAlive.setOnClickListener(v -> runKeepAliveNow());
         card.addView(btnRunKeepAlive);
+
+        btnRevertKeepAlive = createDangerButton("Disable & revert all MicroG RE exemptions");
+        LinearLayout.LayoutParams revLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        revLp.topMargin = dp(8);
+        btnRevertKeepAlive.setLayoutParams(revLp);
+        btnRevertKeepAlive.setOnClickListener(v -> confirmRevertKeepAlive());
+        card.addView(btnRevertKeepAlive);
+
+        card.addView(createNote("Use Revert to cleanly clear Doze, appops, standby bucket, and HyperOS per-app whitelists for MicroG RE & Voice (e.g. to test battery drain)."));
 
         return card;
     }
@@ -506,10 +657,13 @@ public class PatchSettingsActivity extends Activity {
         if (hasWake) {
             swCallWake = addSwitchRow(card,
                     "Incoming call overlay fix",
-                    "Shows a brief invisible 1\u00d71 overlay when an incoming call push arrives so Voice can ring via MicroG.",
+                    "Shows a brief invisible 1\u00d71 overlay when an incoming call push arrives so Voice can ring via MicroG RE.",
                     (btn, checked) -> {
                         if (suppressListeners) return;
                         PatchSettings.setCallWakeEnabled(this, checked);
+                        if (checked) {
+                            checkCallWakePermissionsPrompt();
+                        }
                     });
         }
 
@@ -524,6 +678,9 @@ public class PatchSettingsActivity extends Activity {
                     (btn, checked) -> {
                         if (suppressListeners) return;
                         PatchSettings.setCallRecordEnabled(this, checked);
+                        if (checked) {
+                            checkCallRecordPermissionsPrompt();
+                        }
                     });
         }
 
@@ -575,6 +732,22 @@ public class PatchSettingsActivity extends Activity {
         card.addView(r3.view);
         card.addView(buildDivider());
 
+        if (Build.VERSION.SDK_INT >= 33) {
+            PermissionRow rNotif = createPermissionRow("Notifications (POST_NOTIFICATIONS)", "Grant");
+            tvPermNotifBadge = rNotif.badge;
+            btnPermNotif = rNotif.button;
+            btnPermNotif.setOnClickListener(v -> requestNotificationsPermission());
+            card.addView(rNotif.view);
+            card.addView(buildDivider());
+        }
+
+        PermissionRow rMic = createPermissionRow("Microphone (RECORD_AUDIO)", "Grant");
+        tvPermMicBadge = rMic.badge;
+        btnPermMic = rMic.button;
+        btnPermMic.setOnClickListener(v -> requestRecordAudioPermission());
+        card.addView(rMic.view);
+        card.addView(buildDivider());
+
         PermissionRow r4 = createPermissionRow("Shizuku", "Authorize");
         tvPermShizukuBadge = r4.badge;
         btnPermShizuku = r4.button;
@@ -618,17 +791,20 @@ public class PatchSettingsActivity extends Activity {
 
     // endregion
 
-    // region Refresh & actions.
+    // region Refresh & toggle permission prompts.
 
     private void refreshAll() {
         suppressListeners = true;
         try {
-            if (swEmergencyMaster != null) {
-                swEmergencyMaster.setChecked(PatchSettings.isEmergencyEnabled(this));
-                swEmergencyTier1.setChecked(PatchSettings.isEmergencyTier1Enabled(this));
-                swEmergencyTier2.setChecked(PatchSettings.isEmergencyTier2Enabled(this));
-                swEmergencyTier3.setChecked(PatchSettings.isEmergencyTier3Enabled(this));
-                updateEmergencySubStates();
+            if (tvEmergencyActiveBadge != null) {
+                if (swEmergencyMaster != null) {
+                    swEmergencyMaster.setChecked(PatchSettings.isEmergencyEnabled(this));
+                    swEmergencyTier1.setChecked(PatchSettings.isEmergencyTier1Enabled(this));
+                    swEmergencyTier2.setChecked(PatchSettings.isEmergencyTier2Enabled(this));
+                    swEmergencyTier3.setChecked(PatchSettings.isEmergencyTier3Enabled(this));
+                    updateEmergencySubStates();
+                }
+                refreshEmergencyBadge();
 
                 String testNum = PatchSettings.getEffectiveTestNumber(this);
                 if (testNum.isEmpty()) {
@@ -672,6 +848,19 @@ public class PatchSettingsActivity extends Activity {
         }
     }
 
+    private void refreshEmergencyBadge() {
+        if (tvEmergencyActiveBadge == null) return;
+        boolean allOn = PatchSettings.isEmergencyEnabled(this)
+                && PatchSettings.isEmergencyTier1Enabled(this)
+                && PatchSettings.isEmergencyTier2Enabled(this)
+                && PatchSettings.isEmergencyTier3Enabled(this);
+        if (allOn) {
+            styleBadge(tvEmergencyActiveBadge, "ALWAYS ON", true);
+        } else {
+            styleBadge(tvEmergencyActiveBadge, "DEV OVERRIDE", false);
+        }
+    }
+
     private void updateEmergencySubStates() {
         if (swEmergencyMaster == null) return;
         boolean on = swEmergencyMaster.isChecked();
@@ -694,6 +883,106 @@ public class PatchSettingsActivity extends Activity {
             btnRunKeepAlive.setAlpha(on ? 1.0f : 0.45f);
         }
     }
+
+    private void checkCallWakePermissionsPrompt() {
+        if (Build.VERSION.SDK_INT >= 23 && !Settings.canDrawOverlays(this)) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Allow \"Appear on top\"")
+                    .setMessage("Incoming call overlay fix requires \"Appear on top\" so Voice can wake and ring when MicroG RE delivers an incoming call push.")
+                    .setPositiveButton("Open setting", (d, w) -> openOverlayPermission())
+                    .setNegativeButton("Later", null)
+                    .show();
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Allow Notifications")
+                    .setMessage("Notifications permission is currently off. Allow it so incoming call and text notifications from MicroG RE can appear.")
+                    .setPositiveButton("Allow", (d, w) -> requestNotificationsPermission())
+                    .setNegativeButton("Later", null)
+                    .show();
+        }
+    }
+
+    private void checkCallRecordPermissionsPrompt() {
+        if (Build.VERSION.SDK_INT >= 23
+                && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Allow Microphone permission")
+                    .setMessage("Automatic call recording needs Microphone permission to record your voice during VoIP calls.")
+                    .setPositiveButton("Allow", (d, w) -> requestRecordAudioPermission())
+                    .setNegativeButton("Later", null)
+                    .show();
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 23 && Build.VERSION.SDK_INT < 29
+                && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Allow Storage permission")
+                    .setMessage("Android 9 and older need Storage permission to save recorded calls.")
+                    .setPositiveButton("Allow", (d, w) -> requestPermissions(
+                            new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, REQ_STORAGE))
+                    .setNegativeButton("Later", null)
+                    .show();
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 23
+                && checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Allow Contacts (optional)")
+                    .setMessage("Granting Contacts permission lets saved recordings include the caller's contact name instead of only their phone number.")
+                    .setPositiveButton("Allow", (d, w) -> requestPermissions(
+                            new String[]{Manifest.permission.READ_CONTACTS}, REQ_READ_CONTACTS))
+                    .setNegativeButton("Skip", null)
+                    .show();
+        }
+    }
+
+    private void checkTier1PermissionsPrompt() {
+        if (Build.VERSION.SDK_INT >= 23
+                && checkSelfPermission(Manifest.permission.CALL_PHONE) != PackageManager.PERMISSION_GRANTED) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Allow Phone permission")
+                    .setMessage("Tier 1 direct emergency placement needs CALL_PHONE permission.")
+                    .setPositiveButton("Allow", (d, w) -> requestCallPhonePermission())
+                    .setNegativeButton("Later", null)
+                    .show();
+            return;
+        }
+        if (!isDefaultDialer()) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Set as default phone app")
+                    .setMessage("Tier 1 direct emergency placement requires Voice to be set as the default phone app.")
+                    .setPositiveButton("Set default", (d, w) -> requestDefaultDialer())
+                    .setNegativeButton("Later", null)
+                    .show();
+        }
+    }
+
+    private void checkShizukuPrompt(String featureName) {
+        if (ShizukuBridge.isRunning(this)) {
+            if (!ShizukuBridge.isAuthorized(this)) {
+                new AlertDialog.Builder(this)
+                        .setTitle("Authorize Shizuku")
+                        .setMessage(featureName + " requires Shizuku authorization. Shizuku is running \u2014 authorize Voice now?")
+                        .setPositiveButton("Authorize", (d, w) -> ShizukuBridge.requestPermission(this, REQ_SHIZUKU))
+                        .setNegativeButton("Later", null)
+                        .show();
+            }
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Shizuku is not running")
+                .setMessage(featureName + " uses Shizuku to run. Open Shizuku and start the service, then authorize Voice.")
+                .setPositiveButton("Open Shizuku", (d, w) -> handleShizukuAction())
+                .setNegativeButton("Later", null)
+                .show();
+    }
+
+    // endregion
+
+    // region Feature actions.
 
     private void refreshKeepAliveStatus() {
         if (tvKeepAliveLast == null) return;
@@ -770,7 +1059,7 @@ public class PatchSettingsActivity extends Activity {
             return;
         }
         if (EmergencyCallHandler.isRealEmergencyNumber(this, cleaned)) {
-            Toast.makeText(this, "That is already a real emergency number — enter a non-emergency test number.", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, "That is already a real emergency number \u2014 enter a non-emergency test number.", Toast.LENGTH_LONG).show();
             return;
         }
         PatchSettings.setTestNumber(this, cleaned);
@@ -799,23 +1088,27 @@ public class PatchSettingsActivity extends Activity {
             if (m == current) selected = i;
         }
         new AlertDialog.Builder(this)
-                .setTitle("MicroG heartbeat interval")
+                .setTitle("MicroG RE heartbeat interval")
                 .setSingleChoiceItems(labels, selected, (dialog, which) -> {
                     int chosen = INTERVAL_PRESETS[which];
                     PatchSettings.setKeepAliveIntervalMinutes(this, chosen);
                     MicroGKeepAlive.scheduleNextTick(this);
                     dialog.dismiss();
                     refreshAll();
-                    Toast.makeText(this, "Heartbeat interval set to " + chosen + " min", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(this, "MicroG RE heartbeat set to " + chosen + " min", Toast.LENGTH_SHORT).show();
                 })
                 .setNegativeButton("Cancel", null)
                 .show();
     }
 
     private void runKeepAliveNow() {
+        if (!ShizukuBridge.isRunning(this) || !ShizukuBridge.isAuthorized(this)) {
+            checkShizukuPrompt("MicroG RE keep-alive");
+            return;
+        }
         if (btnRunKeepAlive != null) {
             btnRunKeepAlive.setEnabled(false);
-            btnRunKeepAlive.setText("Running keep-alive...");
+            btnRunKeepAlive.setText("Running MicroG RE keep-alive...");
         }
         final Context app = getApplicationContext();
         Thread t = new Thread(() -> {
@@ -823,7 +1116,7 @@ public class PatchSettingsActivity extends Activity {
             mainHandler.post(() -> {
                 if (isFinishing()) return;
                 if (btnRunKeepAlive != null) {
-                    btnRunKeepAlive.setText("Run keep-alive now");
+                    btnRunKeepAlive.setText("Run MicroG RE keep-alive now");
                     btnRunKeepAlive.setEnabled(PatchSettings.isKeepAliveEnabled(this));
                 }
                 refreshKeepAliveStatus();
@@ -835,18 +1128,56 @@ public class PatchSettingsActivity extends Activity {
         t.start();
     }
 
+    private void confirmRevertKeepAlive() {
+        if (!ShizukuBridge.isRunning(this) || !ShizukuBridge.isAuthorized(this)) {
+            checkShizukuPrompt("Reverting MicroG RE exemptions");
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Revert all MicroG RE exemptions?")
+                .setMessage("This will turn OFF MicroG RE keep-alive, cancel scheduled heartbeats, and reset OS Doze whitelists, appops, standby buckets, and Xiaomi HyperOS per-app freeze/network whitelists back to defaults for ONLY MicroG RE and patched Google Voice.\n\nOther apps are untouched. Useful for testing battery drain or rolling back completely.")
+                .setPositiveButton("Revert & disable", (d, w) -> executeRevertKeepAlive())
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void executeRevertKeepAlive() {
+        if (btnRevertKeepAlive != null) {
+            btnRevertKeepAlive.setEnabled(false);
+            btnRevertKeepAlive.setText("Reverting exemptions...");
+        }
+        final Context app = getApplicationContext();
+        Thread t = new Thread(() -> {
+            final MicroGKeepAlive.RevertResult result = MicroGKeepAlive.revertAllExemptions(app);
+            mainHandler.post(() -> {
+                if (isFinishing()) return;
+                if (btnRevertKeepAlive != null) {
+                    btnRevertKeepAlive.setText("Disable & revert all MicroG RE exemptions");
+                    btnRevertKeepAlive.setEnabled(true);
+                }
+                refreshAll();
+                Toast.makeText(this, result.message, Toast.LENGTH_LONG).show();
+            });
+        }, "MorpheRevertKeepAlive");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private boolean isDefaultDialer() {
+        if (Build.VERSION.SDK_INT < 23) return false;
+        try {
+            TelecomManager tm = (TelecomManager) getSystemService(Context.TELECOM_SERVICE);
+            return tm != null && getPackageName().equals(tm.getDefaultDialerPackage());
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     private void refreshPermissionStatuses() {
         // 1. Default phone app
-        boolean isDefaultDialer = false;
-        if (Build.VERSION.SDK_INT >= 23) {
-            try {
-                TelecomManager tm = (TelecomManager) getSystemService(Context.TELECOM_SERVICE);
-                isDefaultDialer = tm != null && getPackageName().equals(tm.getDefaultDialerPackage());
-            } catch (Throwable ignored) {
-            }
-        }
-        styleBadge(tvPermDialerBadge, isDefaultDialer ? "Active" : "Not default", isDefaultDialer);
-        btnPermDialer.setText(isDefaultDialer ? "Settings" : "Set default");
+        boolean defaultDialer = isDefaultDialer();
+        styleBadge(tvPermDialerBadge, defaultDialer ? "Active" : "Not default", defaultDialer);
+        btnPermDialer.setText(defaultDialer ? "Settings" : "Set default");
 
         // 2. CALL_PHONE
         boolean hasCallPhone = Build.VERSION.SDK_INT < 23
@@ -859,7 +1190,21 @@ public class PatchSettingsActivity extends Activity {
         styleBadge(tvPermOverlayBadge, hasOverlay ? "Granted" : "Missing", hasOverlay);
         btnPermOverlay.setText(hasOverlay ? "Manage" : "Allow");
 
-        // 4. Shizuku
+        // 4. Notifications (Android 13+)
+        if (tvPermNotifBadge != null && Build.VERSION.SDK_INT >= 33) {
+            boolean hasNotif = checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                    == PackageManager.PERMISSION_GRANTED;
+            styleBadge(tvPermNotifBadge, hasNotif ? "Granted" : "Missing", hasNotif);
+            btnPermNotif.setText(hasNotif ? "Settings" : "Grant");
+        }
+
+        // 5. Microphone
+        boolean hasMic = Build.VERSION.SDK_INT < 23
+                || checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+        styleBadge(tvPermMicBadge, hasMic ? "Granted" : "Missing", hasMic);
+        btnPermMic.setText(hasMic ? "App info" : "Grant");
+
+        // 6. Shizuku
         boolean shizukuRunning = ShizukuBridge.isRunning(this);
         boolean shizukuAuth = shizukuRunning && ShizukuBridge.isAuthorized(this);
         if (shizukuAuth) {
@@ -873,7 +1218,7 @@ public class PatchSettingsActivity extends Activity {
             btnPermShizuku.setText("Open");
         }
 
-        // 5. MicroG RE
+        // 7. MicroG RE
         String gmsPkg = PatchSettings.getGmsPackage(this);
         String gmsVersion = getAppVersionName(gmsPkg);
         boolean gmsInstalled = gmsVersion != null;
@@ -910,6 +1255,39 @@ public class PatchSettingsActivity extends Activity {
                 && checkSelfPermission(Manifest.permission.CALL_PHONE) != PackageManager.PERMISSION_GRANTED) {
             try {
                 requestPermissions(new String[]{Manifest.permission.CALL_PHONE}, REQ_CALL_PHONE);
+                return;
+            } catch (Throwable ignored) {
+            }
+        }
+        openAppDetails(getPackageName());
+    }
+
+    private void requestNotificationsPermission() {
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            try {
+                requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIFICATIONS);
+                return;
+            } catch (Throwable ignored) {
+            }
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= 26) {
+                Intent intent = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS);
+                intent.putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName());
+                startActivity(intent);
+                return;
+            }
+        } catch (Throwable ignored) {
+        }
+        openAppDetails(getPackageName());
+    }
+
+    private void requestRecordAudioPermission() {
+        if (Build.VERSION.SDK_INT >= 23
+                && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            try {
+                requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_RECORD_AUDIO);
                 return;
             } catch (Throwable ignored) {
             }
@@ -1106,19 +1484,27 @@ public class PatchSettingsActivity extends Activity {
     }
 
     private Button createActionButton(String text, boolean primary) {
+        return createStyledButton(text, primary ? colorAccent : colorTonalBg, primary ? colorAccentOn : colorTonalText);
+    }
+
+    private Button createDangerButton(String text) {
+        return createStyledButton(text, colorDangerBg, colorDangerText);
+    }
+
+    private Button createStyledButton(String text, int bgColor, int textColor) {
         Button btn = new Button(this);
         btn.setText(text);
         btn.setAllCaps(false);
         btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
         btn.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        btn.setTextColor(primary ? colorAccentOn : colorTonalText);
+        btn.setTextColor(textColor);
         btn.setMinHeight(dp(38));
         btn.setMinimumHeight(dp(38));
         btn.setMinWidth(dp(72));
         btn.setPadding(dp(14), dp(8), dp(14), dp(8));
 
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(primary ? colorAccent : colorTonalBg);
+        bg.setColor(bgColor);
         bg.setCornerRadius(dp(12));
         btn.setBackground(bg);
         if (Build.VERSION.SDK_INT >= 21) {

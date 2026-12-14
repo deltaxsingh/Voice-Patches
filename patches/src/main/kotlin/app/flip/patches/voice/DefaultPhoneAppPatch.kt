@@ -7,7 +7,6 @@ import app.morphe.patcher.extensions.InstructionExtensions.replaceInstruction
 import app.morphe.patcher.patch.patch
 import app.morphe.patcher.patch.resourceXml
 import app.morphe.patcher.patch.stringOption
-import app.morphe.patcher.string
 import app.morphe.patcher.xml.XmlElement
 import com.android.tools.smali.dexlib2.Opcode
 import com.android.tools.smali.dexlib2.iface.instruction.FiveRegisterInstruction
@@ -28,9 +27,9 @@ private const val EMERGENCY_HANDLER = "Lapp/flip/emergency/EmergencyCallHandler;
 internal object VoiceEmergencyDialFingerprint : Fingerprint(
     returnType = "V",
     parameters = listOf("Z"),
-    filters = listOf(
-        string("android.intent.action.DIAL"),
-        string("tel"),
+    strings = listOf(
+        "tel",
+        "android.intent.action.DIAL",
     ),
 )
 
@@ -43,10 +42,10 @@ internal object VoiceEmergencyDialFingerprint : Fingerprint(
 internal object VoiceEmergencyNumberCheckFingerprint : Fingerprint(
     returnType = "Z",
     parameters = listOf("Ljava/lang/String;"),
-    filters = listOf(
-        string("+1933"),
-        string("US"),
-        string("CA"),
+    strings = listOf(
+        "+1933",
+        "US",
+        "CA",
     ),
 )
 

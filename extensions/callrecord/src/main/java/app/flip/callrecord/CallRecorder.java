@@ -187,6 +187,8 @@ public class CallRecorder extends ContentProvider {
         Session() {
             pos[0] = -1;
             pos[1] = -1;
+            lastAt[0] = startedAt;
+            lastAt[1] = startedAt;
         }
 
         void start() {
@@ -313,9 +315,12 @@ public class CallRecorder extends ContentProvider {
             int offset = 0;
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
             boolean eosQueued = false;
+            boolean eosSeen = false;
+            long inputStallDeadline = System.currentTimeMillis() + 3_000L;
             while (offset < pcm.length || (eos && !eosQueued)) {
                 int in = codec.dequeueInputBuffer(10_000);
                 if (in >= 0) {
+                    inputStallDeadline = System.currentTimeMillis() + 3_000L;
                     ByteBuffer ib = codec.getInputBuffer(in);
                     ib.clear();
                     ib.order(ByteOrder.LITTLE_ENDIAN);
@@ -331,17 +336,30 @@ public class CallRecorder extends ContentProvider {
                     boolean last = eos && offset >= pcm.length;
                     codec.queueInputBuffer(in, 0, n * 2, pts, last ? MediaCodec.BUFFER_FLAG_END_OF_STREAM : 0);
                     if (last) eosQueued = true;
+                } else if (System.currentTimeMillis() > inputStallDeadline) {
+                    Log.w(TAG, "Encoder input stalled; stopping encode loop");
+                    break;
                 }
-                drain(info, false);
+                if (drain(info, false)) {
+                    eosSeen = true;
+                }
             }
-            if (eos) drain(info, true);
+            if (eos && !eosSeen) {
+                drain(info, true);
+            }
         }
 
-        private void drain(MediaCodec.BufferInfo info, boolean untilEos) {
+        /** Drains available encoded buffers. Returns true if BUFFER_FLAG_END_OF_STREAM was observed. */
+        private boolean drain(MediaCodec.BufferInfo info, boolean untilEos) {
+            long eosDeadline = untilEos ? (System.currentTimeMillis() + 3_000L) : 0L;
             while (true) {
                 int out = codec.dequeueOutputBuffer(info, untilEos ? 10_000 : 0);
                 if (out == MediaCodec.INFO_TRY_AGAIN_LATER) {
-                    if (!untilEos) return;
+                    if (!untilEos) return false;
+                    if (System.currentTimeMillis() > eosDeadline) {
+                        Log.w(TAG, "Timed out waiting for encoder EOS; finalizing recording anyway");
+                        return false;
+                    }
                     continue;
                 }
                 if (out == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
@@ -359,16 +377,33 @@ public class CallRecorder extends ContentProvider {
                     muxer.writeSampleData(track, ob, info);
                 }
                 codec.releaseOutputBuffer(out, false);
-                if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) return;
+                if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) return true;
             }
         }
 
         private void close() throws Exception {
-            codec.stop();
-            codec.release();
-            if (muxerStarted) muxer.stop();
-            muxer.release();
-            pfd.close();
+            try {
+                codec.stop();
+            } catch (Throwable t) {
+                Log.w(TAG, "codec.stop failed", t);
+            }
+            try {
+                codec.release();
+            } catch (Throwable ignored) {
+            }
+            try {
+                if (muxerStarted) muxer.stop();
+            } catch (Throwable t) {
+                Log.w(TAG, "muxer.stop failed", t);
+            }
+            try {
+                muxer.release();
+            } catch (Throwable ignored) {
+            }
+            try {
+                pfd.close();
+            } catch (Throwable ignored) {
+            }
             ContentResolver cr = appContext.getContentResolver();
             long seconds = encodedSamples / RATE;
             if (seconds < 1 || !muxerStarted) {
@@ -376,18 +411,20 @@ public class CallRecorder extends ContentProvider {
                 Log.w(TAG, "Recording too short, deleted");
                 return;
             }
+            String displayName = fileName() + ".m4a";
             ContentValues v = new ContentValues();
             if (Build.VERSION.SDK_INT >= 29) v.put(MediaStore.MediaColumns.IS_PENDING, 0);
-            v.put(MediaStore.MediaColumns.DISPLAY_NAME, fileName() + ".m4a");
+            v.put(MediaStore.MediaColumns.DISPLAY_NAME, displayName);
             try {
                 cr.update(uri, v, null, null);
             } catch (Throwable t) {
+                Log.w(TAG, "Rename to '" + displayName + "' failed, keeping default name: " + t.getMessage());
                 // Name clash or similar: keep the default name.
                 ContentValues p = new ContentValues();
                 if (Build.VERSION.SDK_INT >= 29) p.put(MediaStore.MediaColumns.IS_PENDING, 0);
                 cr.update(uri, p, null, null);
             }
-            Log.w(TAG, "Recording saved: " + seconds + " s, peak " + maxAbs);
+            Log.w(TAG, "Recording saved: " + displayName + " (" + seconds + " s, peak " + maxAbs + ")");
         }
 
         private void abort() {
@@ -425,8 +462,9 @@ public class CallRecorder extends ContentProvider {
                     Uri address = c.getAddress();
                     String number = address != null ? address.getSchemeSpecificPart() : null;
                     if (number != null && !number.isEmpty()) {
-                        String name = contactName(number);
-                        who = name != null ? name + " (" + number + ")" : number;
+                        String lookupNumber = stripAnonymousPrefix(number);
+                        String name = contactName(lookupNumber);
+                        who = name != null ? name + " (" + lookupNumber + ")" : lookupNumber;
                     }
                 } catch (Throwable ignored) {
                 }
@@ -444,6 +482,15 @@ public class CallRecorder extends ContentProvider {
             if (!direction.isEmpty()) sb.append(' ').append(direction);
             return sb.toString().replaceAll("[\\\\/:*?\"<>|]", "_");
         }
+    }
+
+    private static String stripAnonymousPrefix(String number) {
+        if (number == null) return "";
+        String s = number.trim();
+        if (s.startsWith("*67") && s.length() > 3) return s.substring(3).trim();
+        if (s.startsWith("#31#") && s.length() > 4) return s.substring(4).trim();
+        if (s.startsWith("*31#") && s.length() > 4) return s.substring(4).trim();
+        return s;
     }
 
     private static String contactName(String number) {

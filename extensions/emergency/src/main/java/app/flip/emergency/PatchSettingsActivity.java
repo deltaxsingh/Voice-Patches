@@ -717,7 +717,7 @@ public class PatchSettingsActivity extends Activity {
         btnRelayCleanupLegacy.setOnClickListener(v -> confirmCleanupLegacyExemptions());
         card.addView(btnRelayCleanupLegacy);
 
-        card.addView(createNote("Recommended silent-channel setup: open Stock Voice channels and set incoming calls, texts, and voicemails to Silent. Stock Voice stays quiet while Patched Voice wakes first (preserving Call Recording) and rings as fallback if needed."));
+        card.addView(createNote("Recommended silent-channel setup: open Stock Voice channels and set incoming calls, texts, and voicemails to Silent. Stock Voice stays quiet while Patched Voice wakes first (preserving Call Recording) and rings as fallback if needed.\n\nDo not Force Stop Patched Voice or Stock Google Voice \u2014 Android/HyperOS blocks pushes and the relay until the app is reopened. Swipe from Recents or lock the screen to test."));
 
         return card;
     }
@@ -776,7 +776,7 @@ public class PatchSettingsActivity extends Activity {
 
         swDebugLog = addSwitchRow(card,
                 "Debug log capture",
-                "Live-captures logs to Downloads/morphe-voice-logcat-<time>.txt. With Shizuku authorized, captures unified Voice, Stock Voice relay, and Morphe MicroG 8 GCM tags (Morphe, GmsGcm, googlevoice, VoipConnection, FirebaseMessaging, CallForeground).",
+                "Live-captures logs to Downloads/morphe-voice-logcat-<time>.txt. With Shizuku authorized, captures unified Voice, Stock Voice relay, Morphe MicroG 8 GCM, and full crash stack traces with OEM UI noise filtered.",
                 (btn, checked) -> {
                     if (suppressListeners) return;
                     setDebugLogEnabled(checked);

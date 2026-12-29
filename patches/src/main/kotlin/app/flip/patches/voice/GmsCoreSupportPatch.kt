@@ -41,6 +41,7 @@ import com.android.tools.smali.dexlib2.iface.reference.StringReference
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableStringReference
 
 private const val MICROG_SUPPORT = "Lapp/flip/microg/MicroGSupport;"
+private const val CALL_STYLE_GUARD = "Lapp/flip/microg/CallStyleCrashGuard;"
 
 /** play-services-basement: GooglePlayServicesUtilLight.isGooglePlayServicesAvailable (checks the GMS signature). */
 internal object GooglePlayUtilityFingerprint : Fingerprint(
@@ -373,6 +374,111 @@ val gmsCoreSupportPatch = patch(
                         pending.forEach { (idx, smali) ->
                             mutableMethod.addInstruction(idx, smali)
                         }
+                    }
+                }
+            }
+        }
+        // endregion
+
+        // region Android 14+ CallStyle foreground-service/notification crash guard.
+        // Prevents CallForegroundService crashes when detaching ongoing CallStyle notifications
+        // without a fullScreenIntent (e.g. -4300 on ONGOING_CALL_V2) or updating them outside FGS.
+        val superMap = HashMap<String, String?>()
+        classDefForEach { classDef ->
+            superMap[classDef.type] = classDef.superclass
+        }
+        val frameworkServiceRoots = setOf(
+            "Landroid/app/Service;",
+            "Landroid/app/IntentService;",
+            "Landroid/app/job/JobService;",
+            "Landroid/service/notification/NotificationListenerService;",
+            "Landroid/telecom/ConnectionService;",
+            "Landroid/telecom/InCallService;",
+            "Landroid/service/chooser/ChooserTargetService;",
+        )
+        val serviceClasses = HashSet<String>(frameworkServiceRoots)
+        superMap.keys.forEach { type ->
+            var cur: String? = type
+            var steps = 0
+            while (cur != null && steps < 32) {
+                if (cur in frameworkServiceRoots) {
+                    serviceClasses.add(type)
+                    break
+                }
+                cur = superMap[cur]
+                steps++
+            }
+        }
+        classDefForEach { classDef ->
+            if (classDef.type.startsWith("Lapp/flip/")) return@classDefForEach
+            val classEdits = mutableListOf<Pair<com.android.tools.smali.dexlib2.iface.Method, List<Pair<Int, String>>>>()
+            classDef.methods.forEach { method ->
+                if (method.name == "startForeground" || method.name == "stopForeground" || method.name == "notify") {
+                    return@forEach
+                }
+                val instructions = method.implementation?.instructions?.toList() ?: return@forEach
+                val replacements = mutableListOf<Pair<Int, String>>()
+                instructions.forEachIndexed { idx, insn ->
+                    if (insn.opcode != Opcode.INVOKE_VIRTUAL && insn.opcode != Opcode.INVOKE_VIRTUAL_RANGE) {
+                        return@forEachIndexed
+                    }
+                    val ref = (insn as? ReferenceInstruction)?.reference as? MethodReference
+                        ?: return@forEachIndexed
+                    if (ref.returnType != "V") return@forEachIndexed
+                    val params = ref.parameterTypes.joinToString("")
+                    val targetMethod = when {
+                        ref.definingClass == "Landroid/app/NotificationManager;" && ref.name == "notify" ->
+                            when (params) {
+                                "ILandroid/app/Notification;" ->
+                                    "notify(Landroid/app/NotificationManager;ILandroid/app/Notification;)V"
+                                "Ljava/lang/String;ILandroid/app/Notification;" ->
+                                    "notify(Landroid/app/NotificationManager;Ljava/lang/String;ILandroid/app/Notification;)V"
+                                else -> null
+                            }
+                        ref.definingClass in serviceClasses ->
+                            when {
+                                ref.name == "startForeground" && params == "ILandroid/app/Notification;" ->
+                                    "startForeground(Landroid/app/Service;ILandroid/app/Notification;)V"
+                                ref.name == "startForeground" && params == "ILandroid/app/Notification;I" ->
+                                    "startForeground(Landroid/app/Service;ILandroid/app/Notification;I)V"
+                                ref.name == "stopForeground" && params == "I" ->
+                                    "stopForeground(Landroid/app/Service;I)V"
+                                ref.name == "stopForeground" && params == "Z" ->
+                                    "stopForeground(Landroid/app/Service;Z)V"
+                                else -> null
+                            }
+                        else -> null
+                    } ?: return@forEachIndexed
+                    val smali = when (insn) {
+                        is FiveRegisterInstruction -> {
+                            val regs = listOf(
+                                insn.registerC,
+                                insn.registerD,
+                                insn.registerE,
+                                insn.registerF,
+                                insn.registerG,
+                            ).take(insn.registerCount).joinToString(", ") { "v$it" }
+                            "invoke-static { $regs }, $CALL_STYLE_GUARD->$targetMethod"
+                        }
+                        is RegisterRangeInstruction -> {
+                            val endReg = insn.startRegister + insn.registerCount - 1
+                            "invoke-static/range { v${insn.startRegister} .. v$endReg }, $CALL_STYLE_GUARD->$targetMethod"
+                        }
+                        else -> return@forEachIndexed
+                    }
+                    replacements.add(idx to smali)
+                }
+                if (replacements.isNotEmpty()) {
+                    classEdits.add(method to replacements.sortedByDescending { it.first })
+                }
+            }
+            if (classEdits.isNotEmpty()) {
+                val mutableClass = mutableClassDefBy(classDef)
+                classEdits.forEach { (target, replacements) ->
+                    val mutableMethod = mutableClass.methods.firstOrNull { methodMatchesSignature(it, target) }
+                        ?: return@forEach
+                    replacements.forEach { (idx, smali) ->
+                        mutableMethod.replaceInstruction(idx, smali)
                     }
                 }
             }

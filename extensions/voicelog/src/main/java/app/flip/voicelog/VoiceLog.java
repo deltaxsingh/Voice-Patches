@@ -96,14 +96,23 @@ public class VoiceLog extends ContentProvider {
         thread.start();
     }
 
+    private static final String SHIZUKU_LOGCAT_CMD =
+            "logcat -v threadtime -T 2000 | grep -E \"Morphe|GmsGcm|googlevoice|VoipConnection|FirebaseMessaging|CallForeground\"";
+
+    private static volatile Object activeShizukuProcess;
+    private static volatile String activeCaptureMode = "own-uid";
+
     static void stop() {
         java.lang.Process procToKill;
+        Object shizukuProcToKill;
         synchronized (LOCK) {
             enabled = false;
             running = false;
             generation++;
             procToKill = activeProcess;
             activeProcess = null;
+            shizukuProcToKill = activeShizukuProcess;
+            activeShizukuProcess = null;
         }
         if (procToKill != null) {
             try {
@@ -111,32 +120,82 @@ public class VoiceLog extends ContentProvider {
             } catch (Throwable ignored) {
             }
         }
+        destroyShizukuProcess(shizukuProcToKill);
         Log.w(TAG, "Debug log capture stopped");
+    }
+
+    private static Object tryStartShizukuLogcat(Context context) {
+        try {
+            Class<?> bridge = Class.forName("app.flip.emergency.ShizukuBridge");
+            java.lang.reflect.Method start = bridge.getMethod(
+                    "startStreamingProcess", Context.class, String[].class);
+            return start.invoke(null, context, (Object) new String[]{"sh", "-c", SHIZUKU_LOGCAT_CMD});
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static java.io.InputStream getShizukuInputStream(Object shizukuProc) {
+        if (shizukuProc == null) return null;
+        try {
+            return (java.io.InputStream) shizukuProc.getClass().getMethod("getInputStream").invoke(shizukuProc);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static void destroyShizukuProcess(Object shizukuProc) {
+        if (shizukuProc == null) return;
+        try {
+            shizukuProc.getClass().getMethod("destroy").invoke(shizukuProc);
+        } catch (Throwable ignored) {
+        }
     }
 
     private static void run(Context context, String name, int myGen) {
         OutputStream out = null;
         java.lang.Process logcat = null;
+        Object shizukuProc = null;
         try {
             out = open(context, name);
             if (out == null) return;
-            String header = "Morphe Voice logcat, pid " + Process.myPid() + ", " + Build.MANUFACTURER + " " + Build.MODEL
-                    + ", Android " + Build.VERSION.RELEASE + " (SDK " + Build.VERSION.SDK_INT + ")\n";
-            out.write(header.getBytes(StandardCharsets.UTF_8));
-            out.flush();
 
-            // Own-UID logs only (no READ_LOGS needed); includes the last part of the buffer.
-            logcat = Runtime.getRuntime().exec(new String[]{"logcat", "-v", "threadtime", "-T", "2000"});
+            java.io.InputStream inputStream = null;
+            Object candidate = tryStartShizukuLogcat(context);
+            if (candidate != null) {
+                inputStream = getShizukuInputStream(candidate);
+                if (inputStream != null) {
+                    shizukuProc = candidate;
+                    activeCaptureMode = "shizuku-unified";
+                } else {
+                    destroyShizukuProcess(candidate);
+                }
+            }
+            if (inputStream == null) {
+                activeCaptureMode = "own-uid";
+                // Own-UID logs only (no READ_LOGS needed); includes the last part of the buffer.
+                logcat = Runtime.getRuntime().exec(new String[]{"logcat", "-v", "threadtime", "-T", "2000"});
+                inputStream = logcat.getInputStream();
+            }
+
             synchronized (LOCK) {
                 if (generation != myGen || !enabled) {
-                    logcat.destroy();
+                    if (logcat != null) logcat.destroy();
+                    destroyShizukuProcess(shizukuProc);
                     return;
                 }
                 activeProcess = logcat;
+                activeShizukuProcess = shizukuProc;
             }
-            Log.w(TAG, "Debug log capture started: Downloads/" + name);
 
-            BufferedReader reader = new BufferedReader(new InputStreamReader(logcat.getInputStream(), StandardCharsets.UTF_8));
+            String header = "Morphe Voice logcat (" + activeCaptureMode + "), pid " + Process.myPid()
+                    + ", " + Build.MANUFACTURER + " " + Build.MODEL
+                    + ", Android " + Build.VERSION.RELEASE + " (SDK " + Build.VERSION.SDK_INT + ")\n";
+            out.write(header.getBytes(StandardCharsets.UTF_8));
+            out.flush();
+            Log.w(TAG, "Debug log capture started (" + activeCaptureMode + "): Downloads/" + name);
+
+            BufferedReader reader = new BufferedReader(new InputStreamReader(inputStream, StandardCharsets.UTF_8));
             long written = header.length();
             long lastFlush = System.currentTimeMillis();
             String line;
@@ -169,10 +228,12 @@ public class VoiceLog extends ContentProvider {
                 } catch (Throwable ignored) {
                 }
             }
+            destroyShizukuProcess(shizukuProc);
             synchronized (LOCK) {
                 if (generation == myGen) {
                     running = false;
                     activeProcess = null;
+                    activeShizukuProcess = null;
                 }
             }
             try {
@@ -249,6 +310,7 @@ public class VoiceLog extends ContentProvider {
         b.putBoolean("enabled", enabled);
         b.putBoolean("running", running);
         b.putString("fileName", currentFileName == null ? "" : currentFileName);
+        b.putString("captureMode", activeCaptureMode == null ? "own-uid" : activeCaptureMode);
         return b;
     }
 

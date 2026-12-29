@@ -125,6 +125,22 @@ val stockVoiceRelayPatch = patch(
                 }
             }
 
+            val answerActivityName = "$RELAY_PKG.RelayAnswerActivity"
+            val hasAnswerActivity = manifest.elements("activity")
+                .any { it.attribute("android:name") == answerActivityName }
+            if (!hasAnswerActivity) {
+                application.appendChild("activity") {
+                    setAttribute("android:name", answerActivityName)
+                    setAttribute("android:exported", "false")
+                    setAttribute("android:launchMode", "singleTop")
+                    setAttribute("android:taskAffinity", "")
+                    setAttribute("android:excludeFromRecents", "true")
+                    setAttribute("android:showWhenLocked", "true")
+                    setAttribute("android:turnScreenOn", "true")
+                    setAttribute("android:theme", "@android:style/Theme.Translucent.NoTitleBar")
+                }
+            }
+
             val receiverName = "$RELAY_PKG.StockVoiceRelayActionReceiver"
             val hasReceiver = manifest.elements("receiver")
                 .any { it.attribute("android:name") == receiverName }

@@ -31,6 +31,9 @@ public class RelayIncomingCallActivity extends Activity {
     private boolean isTest;
     private TextView tvTitle;
     private TextView tvSubtitle;
+    private View declineButton;
+    private View answerButton;
+    private boolean actionDispatched;
 
     public static void dismissIfActive() {
         MAIN.post(() -> {
@@ -92,6 +95,15 @@ public class RelayIncomingCallActivity extends Activity {
         if (intent == null) return;
         callToken = intent.getLongExtra(StockVoiceRelay.EXTRA_CALL_TOKEN, 0L);
         isTest = intent.getBooleanExtra(StockVoiceRelay.EXTRA_IS_TEST, false);
+        actionDispatched = false;
+        if (declineButton != null) {
+            declineButton.setEnabled(true);
+            declineButton.setAlpha(1f);
+        }
+        if (answerButton != null) {
+            answerButton.setEnabled(true);
+            answerButton.setAlpha(1f);
+        }
         String title = intent.getStringExtra(StockVoiceRelay.EXTRA_CALLER_TITLE);
         String text = intent.getStringExtra(StockVoiceRelay.EXTRA_CALLER_TEXT);
         if (tvTitle != null) {
@@ -142,25 +154,49 @@ public class RelayIncomingCallActivity extends Activity {
         buttons.setOrientation(LinearLayout.HORIZONTAL);
         buttons.setGravity(Gravity.CENTER);
 
-        View decline = buildCallButton("Decline", 0xFFD93025, v -> {
-            StockVoiceRelay.handleRelayDecline(this, callToken, isTest);
-            finish();
+        declineButton = buildCallButton("Decline", 0xFFD93025, v -> {
+            if (actionDispatched) return;
+            actionDispatched = true;
+            setButtonsEnabled(false);
+            if (tvSubtitle != null) tvSubtitle.setText("Declining...");
+            StockVoiceRelay.handleRelayDeclineFromActivity(
+                    this, callToken, isTest, () -> MAIN.postDelayed(() -> {
+                        if (!isFinishing()) finish();
+                    }, 200L));
         });
-        View answer = buildCallButton("Answer", 0xFF1E8E3E, v -> {
-            StockVoiceRelay.handleRelayAnswer(this, callToken, isTest);
-            finish();
+        answerButton = buildCallButton("Answer", 0xFF1E8E3E, v -> {
+            if (actionDispatched) return;
+            actionDispatched = true;
+            setButtonsEnabled(false);
+            if (tvSubtitle != null) tvSubtitle.setText("Answering...");
+            StockVoiceRelay.handleRelayAnswerFromActivity(
+                    this, callToken, isTest, () -> MAIN.postDelayed(() -> {
+                        if (!isFinishing()) finish();
+                    }, 350L));
         });
 
         LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         dlp.rightMargin = dp(56);
-        decline.setLayoutParams(dlp);
+        declineButton.setLayoutParams(dlp);
 
-        buttons.addView(decline);
-        buttons.addView(answer);
+        buttons.addView(declineButton);
+        buttons.addView(answerButton);
         root.addView(buttons);
 
         return root;
+    }
+
+    private void setButtonsEnabled(boolean enabled) {
+        float alpha = enabled ? 1f : 0.5f;
+        if (declineButton != null) {
+            declineButton.setEnabled(enabled);
+            declineButton.setAlpha(alpha);
+        }
+        if (answerButton != null) {
+            answerButton.setEnabled(enabled);
+            answerButton.setAlpha(alpha);
+        }
     }
 
     private View buildCallButton(String label, int circleColor, View.OnClickListener onClick) {

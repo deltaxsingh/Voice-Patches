@@ -1,5 +1,6 @@
 package app.flip.emergency;
 
+import android.app.Activity;
 import android.app.ActivityOptions;
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -70,6 +71,7 @@ public final class StockVoiceRelay {
     public static final String EXTRA_STOCK_KEY = "stock_key";
 
     private static final long WAKE_LOCK_TIMEOUT_MS = 25_000L;
+    private static final long WAKE_NUDGE_COOLDOWN_MS = 5_000L;
     private static final long CALL_SNOOZE_MS = 35_000L;
     private static final long MSG_SNOOZE_MS = 15_000L;
     private static final long NATIVE_CALL_RECENCY_MS = 8_000L;
@@ -84,6 +86,7 @@ public final class StockVoiceRelay {
     private static volatile Context appContext;
     private static volatile long lastPatchedPushMs;
     private static volatile long lastPatchedCallStartedMs;
+    private static volatile long lastWakeNudgeMs;
     private static volatile long callTokenSeq;
 
     private static PendingCall activeCall;
@@ -361,18 +364,38 @@ public final class StockVoiceRelay {
             return;
         }
 
+        String title = extractTitle(n);
+        String text = extractText(n);
+
+        if (isCallPreparingNotification(n, title, text)) {
+            boolean keepActive;
+            synchronized (CALL_LOCK) {
+                keepActive = activeCall != null && !activeCall.isTest && activeCall.fallbackAnswered;
+            }
+            if (keepActive) {
+                Log.d(TAG, "Stock Voice ONGOING_CALL_V2 active (fallback answered) — leaving untouched");
+                return;
+            }
+            snoozeStockCallNotification(service, sbn);
+            long now = SystemClock.elapsedRealtime();
+            if (lastPatchedCallStartedMs == 0L || (now - lastPatchedCallStartedMs) >= NATIVE_CALL_RECENCY_MS) {
+                acquireWakeLock(service);
+                nudgeMicroGAndPatchedVoiceAsync(service);
+                record(service, "Stock Voice preparing call — waking Patched Voice early");
+            }
+            return;
+        }
+
         // Skip group summaries and silent/empty foreground sync placeholders.
         if ((n.flags & Notification.FLAG_GROUP_SUMMARY) != 0) {
             hideStockNotification(service, sbn, MSG_SNOOZE_MS);
             return;
         }
-        String title = extractTitle(n);
-        String text = extractText(n);
         if (TextUtils.isEmpty(title) && TextUtils.isEmpty(text)) {
             return;
         }
-        if ((n.flags & Notification.FLAG_ONGOING_EVENT) != 0 && !sbn.isClearable()) {
-            // Skip persistent non-call foreground service notifications.
+        if (isNonMessageServiceNotification(sbn, n)) {
+            // Skip persistent/background/service notifications so they are never mirrored as messages.
             return;
         }
 
@@ -460,16 +483,7 @@ public final class StockVoiceRelay {
             StatusBarNotification sbn,
             Notification n,
             String stockKey) {
-        if (Build.VERSION.SDK_INT >= 26) {
-            try {
-                service.snoozeNotification(sbn.getKey(), CALL_SNOOZE_MS);
-            } catch (Throwable t) {
-                Log.w(TAG, "Call snoozeNotification failed, falling back to hide: " + t.getMessage());
-                hideStockNotification(service, sbn, CALL_SNOOZE_MS);
-            }
-        } else {
-            hideStockNotification(service, sbn, CALL_SNOOZE_MS);
-        }
+        snoozeStockCallNotification(service, sbn);
 
         synchronized (CALL_LOCK) {
             if (activeCall != null && !activeCall.isTest && stockKey.equals(activeCall.stockKey)
@@ -523,6 +537,15 @@ public final class StockVoiceRelay {
     }
 
     private static void nudgeMicroGAndPatchedVoiceAsync(Context context) {
+        long now = SystemClock.elapsedRealtime();
+        synchronized (CALL_LOCK) {
+            if (lastWakeNudgeMs > 0L && (now - lastWakeNudgeMs) < WAKE_NUDGE_COOLDOWN_MS) {
+                Log.d(TAG, "Skipping duplicate wake nudge within cooldown");
+                return;
+            }
+            lastWakeNudgeMs = now;
+        }
+
         final Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
         final String selfPkg = sanitizePackage(app.getPackageName());
         final String gmsPkg = sanitizePackage(PatchSettings.getGmsPackage(app));
@@ -539,15 +562,15 @@ public final class StockVoiceRelay {
                 Log.d(TAG, "Direct MicroG RECONNECT broadcast skipped: " + tr.getMessage());
             }
 
-            // 2. Single fast Shizuku batch (tempwhitelist + FORCE_TRY_RECONNECT + foreground McsService).
+            // 2. Single fast Shizuku batch (tempwhitelist + FORCE_TRY_RECONNECT + McsService connect).
             if (!ShizukuBridge.isRunning(app) || !ShizukuBridge.isAuthorized(app)) {
                 return;
             }
-            String cmd = "cmd deviceidle tempwhitelist -d 30000 -r 301 " + selfPkg + " >/dev/null 2>&1; "
-                    + "cmd deviceidle tempwhitelist -d 30000 -r 301 " + gmsPkg + " >/dev/null 2>&1; "
+            String cmd = "cmd deviceidle tempwhitelist -d 30000 " + selfPkg + " 2>&1; "
+                    + "cmd deviceidle tempwhitelist -d 30000 " + gmsPkg + " 2>&1; "
                     + "am broadcast -a org.microg.gms.gcm.FORCE_TRY_RECONNECT -n "
                     + gmsPkg + "/org.microg.gms.gcm.TriggerReceiver >/dev/null 2>&1; "
-                    + "am start-service -a org.microg.gms.gcm.mcs.CONNECT --ez foreground true -n "
+                    + "am start-service -a org.microg.gms.gcm.mcs.CONNECT -n "
                     + gmsPkg + "/org.microg.gms.gcm.McsService >/dev/null 2>&1; true";
             ShizukuBridge.ExecResult res = ShizukuBridge.exec(app, new String[]{"sh", "-c", cmd}, 4_000L);
             Log.w(TAG, "Shizuku wake nudge exit=" + res.exitCode + (res.output.isEmpty() ? "" : " out=" + res.output));
@@ -578,26 +601,42 @@ public final class StockVoiceRelay {
         if (nm == null) return;
         ensureCallChannel(nm);
 
-        Intent answerIntent = new Intent(context, StockVoiceRelayActionReceiver.class);
-        answerIntent.setAction(ACTION_ANSWER);
-        answerIntent.putExtra(EXTRA_CALL_TOKEN, call.token);
-        answerIntent.putExtra(EXTRA_IS_TEST, call.isTest);
-
-        Intent declineIntent = new Intent(context, StockVoiceRelayActionReceiver.class);
-        declineIntent.setAction(ACTION_DECLINE);
-        declineIntent.putExtra(EXTRA_CALL_TOKEN, call.token);
-        declineIntent.putExtra(EXTRA_IS_TEST, call.isTest);
+        String relaySubtitle = TextUtils.isEmpty(call.text)
+                ? "Incoming call \u2022 Relay"
+                : (call.text.contains("Relay") ? call.text : call.text + " \u2022 Relay");
 
         int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
         if (Build.VERSION.SDK_INT >= 23) piFlags |= PendingIntent.FLAG_IMMUTABLE;
 
-        PendingIntent answerPi = PendingIntent.getBroadcast(context, 1001, answerIntent, piFlags);
-        PendingIntent declinePi = PendingIntent.getBroadcast(context, 1002, declineIntent, piFlags);
+        Intent answerIntent = new Intent(context, RelayAnswerActivity.class);
+        answerIntent.setAction(ACTION_ANSWER);
+        answerIntent.putExtra(EXTRA_CALL_TOKEN, call.token);
+        answerIntent.putExtra(EXTRA_IS_TEST, call.isTest);
+        answerIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION);
+        PendingIntent answerPi = PendingIntent.getActivity(context, 1001, answerIntent, piFlags);
+
+        boolean declineIsActivity = Build.VERSION.SDK_INT >= 31
+                && call.declineIntent != null && call.declineIntent.isActivity();
+        PendingIntent declinePi;
+        if (declineIsActivity) {
+            Intent declineIntent = new Intent(context, RelayAnswerActivity.class);
+            declineIntent.setAction(ACTION_DECLINE);
+            declineIntent.putExtra(EXTRA_CALL_TOKEN, call.token);
+            declineIntent.putExtra(EXTRA_IS_TEST, call.isTest);
+            declineIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION);
+            declinePi = PendingIntent.getActivity(context, 1002, declineIntent, piFlags);
+        } else {
+            Intent declineIntent = new Intent(context, StockVoiceRelayActionReceiver.class);
+            declineIntent.setAction(ACTION_DECLINE);
+            declineIntent.putExtra(EXTRA_CALL_TOKEN, call.token);
+            declineIntent.putExtra(EXTRA_IS_TEST, call.isTest);
+            declinePi = PendingIntent.getBroadcast(context, 1002, declineIntent, piFlags);
+        }
 
         Intent fullScreen = new Intent(context, RelayIncomingCallActivity.class);
         fullScreen.putExtra(EXTRA_CALL_TOKEN, call.token);
         fullScreen.putExtra(EXTRA_CALLER_TITLE, call.title);
-        fullScreen.putExtra(EXTRA_CALLER_TEXT, call.text);
+        fullScreen.putExtra(EXTRA_CALLER_TEXT, relaySubtitle);
         fullScreen.putExtra(EXTRA_IS_TEST, call.isTest);
         fullScreen.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         PendingIntent fullScreenPi = PendingIntent.getActivity(context, 1003, fullScreen, piFlags);
@@ -608,7 +647,7 @@ public final class StockVoiceRelay {
 
         builder.setSmallIcon(android.R.drawable.sym_call_incoming)
                 .setContentTitle(call.title)
-                .setContentText(call.text)
+                .setContentText(relaySubtitle)
                 .setCategory(Notification.CATEGORY_CALL)
                 .setOngoing(true)
                 .setAutoCancel(false)
@@ -657,12 +696,29 @@ public final class StockVoiceRelay {
     }
 
     public static void handleRelayAnswer(Context context, long token, boolean isTest) {
-        if (context == null) return;
+        executeRelayAnswer(context, null, token, isTest, null);
+    }
+
+    public static void handleRelayAnswerFromActivity(
+            Activity activity, long token, boolean isTest, Runnable onComplete) {
+        executeRelayAnswer(activity, activity, token, isTest, onComplete);
+    }
+
+    private static void executeRelayAnswer(
+            Context context, Activity sourceActivity, long token, boolean isTest, Runnable onComplete) {
+        if (context == null) {
+            if (onComplete != null) MAIN.post(onComplete);
+            return;
+        }
         init(context);
         final PendingCall call;
         synchronized (CALL_LOCK) {
             if (activeCall == null || (token != 0L && activeCall.token != token)) {
-                dismissFallbackUi(context);
+                cancelFallbackNotificationOnly(context);
+                if (!(sourceActivity instanceof RelayIncomingCallActivity)) {
+                    RelayIncomingCallActivity.dismissIfActive();
+                }
+                if (onComplete != null) MAIN.post(onComplete);
                 return;
             }
             clearPendingFallbackTimerLocked();
@@ -674,54 +730,93 @@ public final class StockVoiceRelay {
             }
         }
 
-        dismissFallbackUi(context);
+        cancelFallbackNotificationOnly(context);
+        if (!(sourceActivity instanceof RelayIncomingCallActivity)) {
+            RelayIncomingCallActivity.dismissIfActive();
+        }
 
         if (isTest || call.isTest) {
             releaseWakeLock();
             showToast(context, "Relay test answered OK");
             record(context, "Test Relay incoming call answered");
+            if (onComplete != null) MAIN.post(onComplete);
             return;
         }
 
         final Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
-        Thread t = new Thread(() -> {
+        final Context sender = sourceActivity != null ? sourceActivity : app;
+        final Runnable dispatchAnswerOnMain = () -> {
             try {
-                if (PatchSettings.isRelayStrictAudioMuteEnabled(app)
-                        && ShizukuBridge.isRunning(app) && ShizukuBridge.isAuthorized(app)) {
+                if (call.answerIntent != null) {
+                    sendPendingIntentWithBal(sender, call.answerIntent);
+                    record(app, "Fallback answered via Stock Voice (" + call.title + ")");
+                } else {
+                    launchStockVoiceFallback(sender);
+                    record(app, "Fallback Answer action missing; opened Stock Voice");
+                }
+            } catch (PendingIntent.CanceledException ce) {
+                Log.w(TAG, "Fallback Answer intent expired: " + ce.getMessage());
+                record(app, "Fallback Answer intent expired (call ended)");
+            } catch (Throwable tr) {
+                Log.e(TAG, "handleRelayAnswer failed", tr);
+                launchStockVoiceFallback(sender);
+                record(app, "Fallback Answer error: " + tr.getMessage());
+            } finally {
+                releaseWakeLock();
+                if (onComplete != null) {
+                    onComplete.run();
+                }
+            }
+        };
+
+        if (PatchSettings.isRelayStrictAudioMuteEnabled(app)
+                && ShizukuBridge.isRunning(app) && ShizukuBridge.isAuthorized(app)) {
+            Thread t = new Thread(() -> {
+                try {
                     ShizukuBridge.ExecResult res = ShizukuBridge.exec(
                             app,
                             new String[]{"sh", "-c", "cmd appops set " + STOCK_VOICE_PKG + " PLAY_AUDIO allow"},
                             3_000L);
                     stockAudioTemporarilyRestored = (res.exitCode == 0);
                     Log.w(TAG, "Temporarily restored Stock Voice PLAY_AUDIO exit=" + res.exitCode);
+                } catch (Throwable tr) {
+                    Log.w(TAG, "Failed restoring Stock Voice PLAY_AUDIO: " + tr.getMessage());
                 }
-
-                if (call.answerIntent != null) {
-                    sendPendingIntentWithBal(app, call.answerIntent);
-                    record(app, "Fallback answered via Stock Voice (" + call.title + ")");
-                } else {
-                    launchStockVoiceFallback(app);
-                    record(app, "Fallback Answer action missing; opened Stock Voice");
-                }
-            } catch (Throwable tr) {
-                Log.e(TAG, "handleRelayAnswer failed", tr);
-                launchStockVoiceFallback(app);
-                record(app, "Fallback Answer error: " + tr.getMessage());
-            } finally {
-                releaseWakeLock();
-            }
-        }, "MorpheRelayAnswer");
-        t.setDaemon(true);
-        t.start();
+                MAIN.post(dispatchAnswerOnMain);
+            }, "MorpheRelayAnswer");
+            t.setDaemon(true);
+            t.start();
+        } else if (Looper.myLooper() == Looper.getMainLooper()) {
+            dispatchAnswerOnMain.run();
+        } else {
+            MAIN.post(dispatchAnswerOnMain);
+        }
     }
 
     public static void handleRelayDecline(Context context, long token, boolean isTest) {
-        if (context == null) return;
+        executeRelayDecline(context, null, token, isTest, null);
+    }
+
+    public static void handleRelayDeclineFromActivity(
+            Activity activity, long token, boolean isTest, Runnable onComplete) {
+        executeRelayDecline(activity, activity, token, isTest, onComplete);
+    }
+
+    private static void executeRelayDecline(
+            Context context, Activity sourceActivity, long token, boolean isTest, Runnable onComplete) {
+        if (context == null) {
+            if (onComplete != null) MAIN.post(onComplete);
+            return;
+        }
         init(context);
         final PendingCall call;
         synchronized (CALL_LOCK) {
             if (activeCall == null || (token != 0L && activeCall.token != token)) {
-                dismissFallbackUi(context);
+                cancelFallbackNotificationOnly(context);
+                if (!(sourceActivity instanceof RelayIncomingCallActivity)) {
+                    RelayIncomingCallActivity.dismissIfActive();
+                }
+                if (onComplete != null) MAIN.post(onComplete);
                 return;
             }
             clearPendingFallbackTimerLocked();
@@ -729,26 +824,36 @@ public final class StockVoiceRelay {
             activeCall = null;
         }
 
-        dismissFallbackUi(context);
+        cancelFallbackNotificationOnly(context);
+        if (!(sourceActivity instanceof RelayIncomingCallActivity)) {
+            RelayIncomingCallActivity.dismissIfActive();
+        }
         releaseWakeLock();
 
         if (isTest || call.isTest) {
             showToast(context, "Relay test declined OK");
             record(context, "Test Relay incoming call declined");
+            if (onComplete != null) MAIN.post(onComplete);
             return;
         }
 
+        final Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        final Context sender = sourceActivity != null ? sourceActivity : app;
         if (call.declineIntent != null) {
             try {
-                sendPendingIntentWithBal(context, call.declineIntent);
-                record(context, "Fallback declined via Stock Voice (" + call.title + ")");
+                sendPendingIntentWithBal(sender, call.declineIntent);
+                record(app, "Fallback declined via Stock Voice (" + call.title + ")");
+            } catch (PendingIntent.CanceledException ce) {
+                Log.w(TAG, "Fallback Decline intent expired: " + ce.getMessage());
+                record(app, "Fallback Decline intent expired (call ended)");
             } catch (Throwable tr) {
                 Log.e(TAG, "handleRelayDecline failed", tr);
-                record(context, "Fallback Decline error: " + tr.getMessage());
+                record(app, "Fallback Decline error: " + tr.getMessage());
             }
         } else {
-            record(context, "Fallback Decline action missing (" + call.title + ")");
+            record(app, "Fallback Decline action missing (" + call.title + ")");
         }
+        if (onComplete != null) MAIN.post(onComplete);
     }
 
     public static void handleRelayMarkRead(Context context, String stockKey) {
@@ -1107,6 +1212,57 @@ public final class StockVoiceRelay {
                 && extractAnswerIntent(n) == null;
     }
 
+    private static boolean isCallPreparingNotification(Notification n, String title, String text) {
+        if (n == null) return false;
+        if (Build.VERSION.SDK_INT >= 26 && "ONGOING_CALL_V2".equals(n.getChannelId())) {
+            return true;
+        }
+        String normTitle = normalize(title);
+        String normText = normalize(text);
+        return normTitle.contains("preparing for an internet call")
+                || normText.contains("preparing for an internet call")
+                || normTitle.contains("preparing for a call")
+                || normText.contains("preparing for a call");
+    }
+
+    private static boolean isNonMessageServiceNotification(StatusBarNotification sbn, Notification n) {
+        if (n == null) return true;
+        if ((n.flags & (Notification.FLAG_FOREGROUND_SERVICE
+                | Notification.FLAG_NO_CLEAR
+                | Notification.FLAG_ONGOING_EVENT)) != 0) {
+            return true;
+        }
+        if ((n.flags & Notification.FLAG_LOCAL_ONLY) != 0 && sbn != null && !sbn.isClearable()) {
+            return true;
+        }
+        if (Notification.CATEGORY_SERVICE.equals(n.category)
+                || Notification.CATEGORY_PROGRESS.equals(n.category)) {
+            return true;
+        }
+        if (Build.VERSION.SDK_INT >= 26) {
+            String channel = n.getChannelId();
+            if ("BackgroundProcessingNotification".equals(channel)
+                    || "ONGOING_CALL_V2".equals(channel)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void snoozeStockCallNotification(StockVoiceRelayService service, StatusBarNotification sbn) {
+        if (service == null || sbn == null) return;
+        if (Build.VERSION.SDK_INT >= 26) {
+            try {
+                service.snoozeNotification(sbn.getKey(), CALL_SNOOZE_MS);
+            } catch (Throwable t) {
+                Log.w(TAG, "Call snoozeNotification failed, falling back to hide: " + t.getMessage());
+                hideStockNotification(service, sbn, CALL_SNOOZE_MS);
+            }
+        } else {
+            hideStockNotification(service, sbn, CALL_SNOOZE_MS);
+        }
+    }
+
     @SuppressWarnings("deprecation")
     private static PendingIntent extractAnswerIntent(Notification n) {
         if (n == null) return null;
@@ -1290,16 +1446,19 @@ public final class StockVoiceRelay {
         }
     }
 
-    private static void dismissFallbackUi(Context context) {
-        if (context != null) {
-            NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
-            if (nm != null) {
-                try {
-                    nm.cancel(FALLBACK_CALL_NOTIF_ID);
-                } catch (Throwable ignored) {
-                }
+    private static void cancelFallbackNotificationOnly(Context context) {
+        if (context == null) return;
+        NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm != null) {
+            try {
+                nm.cancel(FALLBACK_CALL_NOTIF_ID);
+            } catch (Throwable ignored) {
             }
         }
+    }
+
+    private static void dismissFallbackUi(Context context) {
+        cancelFallbackNotificationOnly(context);
         RelayIncomingCallActivity.dismissIfActive();
     }
 

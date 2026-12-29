@@ -97,7 +97,8 @@ public class VoiceLog extends ContentProvider {
     }
 
     private static final String SHIZUKU_LOGCAT_CMD =
-            "logcat -v threadtime -T 2000 | grep -E \"Morphe|GmsGcm|googlevoice|VoipConnection|FirebaseMessaging|CallForeground\"";
+            "logcat -v threadtime -T 2000 | grep -E \"Morphe|GmsGcm|googlevoice|VoipConnection|FirebaseMessaging|CallForeground\" "
+                    + "| grep -vE \"SurfaceFlinger|SurfaceComposer|LayerHistory|BLAST|InsetsSource|CoreBackPreview|Kumiho|RenderEngine|VRI\\[|WindowManager: Relayout|ViewRootImpl|ExpandableNotifRow|AppIconSolution|HoneySpace|StatusBarIconView|LegacyNotificationIconArea|StackScroller|NowBarItemManager|OngoingActivity|InsignificantCoordinator|InputDispatcher|ImeTracker|GoogleInputMethodService|DesktopModeLaunchParamsModifier|TaskLaunchParamsModifier\"";
 
     private static volatile Object activeShizukuProcess;
     private static volatile String activeCaptureMode = "own-uid";

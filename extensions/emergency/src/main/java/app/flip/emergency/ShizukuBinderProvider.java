@@ -56,6 +56,7 @@ public class ShizukuBinderProvider extends ContentProvider {
         Context ctx = getContext();
         if (ctx != null) {
             EmergencyCallHandler.init(ctx);
+            StockVoiceRelay.init(ctx);
             PatchSettings.registerLauncherShortcut(ctx);
             Application app = ctx instanceof Application
                     ? (Application) ctx
@@ -72,6 +73,9 @@ public class ShizukuBinderProvider extends ContentProvider {
     @Override
     public Bundle call(String method, String arg, Bundle extras) {
         if (method == null) return null;
+        if ("ping".equals(method)) {
+            return new Bundle();
+        }
         Context ctx = getContext();
         if (ShizukuBridge.METHOD_SEND_BINDER.equals(method)) {
             if (extras == null || ctx == null) return new Bundle();

@@ -62,6 +62,7 @@ public class PatchSettingsActivity extends Activity {
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final AtomicInteger microGProbeGen = new AtomicInteger(0);
+    private final AtomicInteger watchdogProbeGen = new AtomicInteger(0);
     private boolean darkMode;
     private boolean suppressListeners;
 
@@ -100,17 +101,20 @@ public class PatchSettingsActivity extends Activity {
     private TextView tvRelayListenerBadge;
     private TextView tvRelayFsiBadge;
     private TextView tvRelayShizukuBadge;
+    private TextView tvRelayWatchdogBadge;
     private LinearLayout boxMicroGWarning;
     private TextView tvMicroGWarningText;
     private TextView tvRelayLegacyWarning;
     private Switch swRelayEnabled;
     private Switch swRelayFallbackBridge;
+    private Switch swRelayWatchdog;
     private LinearLayout rowRelayDelay;
     private Button btnRelayDelay;
     private Switch swRelayStrictMute;
     private TextView tvRelayDelay;
     private TextView tvRelayLast;
     private Button btnRelaySetup;
+    private Button btnRelayBannerFix;
     private Button btnTestCall;
     private Button btnRelayRestore;
     private Button btnRelayCleanupLegacy;
@@ -592,6 +596,7 @@ public class PatchSettingsActivity extends Activity {
         tvRelayListenerBadge = addHealthRow(healthBox, "Notification Access");
         tvRelayFsiBadge = addHealthRow(healthBox, "Full-screen call alerts");
         tvRelayShizukuBadge = addHealthRow(healthBox, "Shizuku");
+        tvRelayWatchdogBadge = addHealthRow(healthBox, "Force-Stop Watchdog");
         card.addView(healthBox);
 
         boxMicroGWarning = new LinearLayout(this);
@@ -679,6 +684,30 @@ public class PatchSettingsActivity extends Activity {
 
         card.addView(buildDivider());
 
+        swRelayWatchdog = addSwitchRow(card,
+                "Shizuku Force-Stop Watchdog (opt-in)",
+                "Zero-polling UID-2000 Shizuku watcher on Android's events log. Survives Force Stop of Patched Voice, automatically un-stops Patched Voice if force-closed, and wakes Patched Voice + Morphe MicroG 8 when Stock Voice prepares a call.",
+                (btn, checked) -> {
+                    if (suppressListeners) return;
+                    if (checked && (!ShizukuBridge.isRunning(this) || !ShizukuBridge.isAuthorized(this))) {
+                        suppressListeners = true;
+                        swRelayWatchdog.setChecked(false);
+                        suppressListeners = false;
+                        checkShizukuPrompt("Shizuku Force-Stop Watchdog");
+                        return;
+                    }
+                    PatchSettings.setRelayWatchdogEnabled(this, checked);
+                    final Context app = getApplicationContext();
+                    runRelayBackgroundOp(
+                            checked ? "Starting Shizuku Force-Stop Watchdog..." : "Stopping Shizuku Force-Stop Watchdog...",
+                            () -> checked
+                                    ? StockVoiceRelay.startWatchdogViaShizuku(app)
+                                    : StockVoiceRelay.stopWatchdogViaShizuku(app),
+                            null);
+                });
+
+        card.addView(buildDivider());
+
         // Fallback wait delay picker
         rowRelayDelay = new LinearLayout(this);
         rowRelayDelay.setOrientation(LinearLayout.HORIZONTAL);
@@ -741,6 +770,14 @@ public class PatchSettingsActivity extends Activity {
         btnRelaySetup.setOnClickListener(v -> runOneTapRelaySetup());
         card.addView(btnRelaySetup);
 
+        btnRelayBannerFix = createActionButton("Fix 'Check your settings' banner (Shizuku)", false);
+        LinearLayout.LayoutParams fullLpBanner = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        fullLpBanner.topMargin = dp(8);
+        btnRelayBannerFix.setLayoutParams(fullLpBanner);
+        btnRelayBannerFix.setOnClickListener(v -> runBannerFixSetup());
+        card.addView(btnRelayBannerFix);
+
         LinearLayout twoBtnRow = new LinearLayout(this);
         twoBtnRow.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams trLp = new LinearLayout.LayoutParams(
@@ -780,7 +817,7 @@ public class PatchSettingsActivity extends Activity {
         btnRelayCleanupLegacy.setOnClickListener(v -> confirmCleanupLegacyExemptions());
         card.addView(btnRelayCleanupLegacy);
 
-        card.addView(createNote("Wake-only mode (default): open Stock Voice channels and set incoming calls, texts, and voicemails to Silent. Stock Voice only pokes Morphe MicroG 8 so Patched Voice rings, answers, and records natively. Turn on the Fallback bridge toggle only if you also want Stock Voice proxy rings and message mirroring when MicroG 8 is slow or offline.\n\nKeep Patched Voice on standard Android Unrestricted battery / Allow background usage (so Google Voice doesn't show 'Check your settings'). On Xiaomi/HyperOS, enable Background autostart + Battery: No restrictions for Morphe MicroG 8.\n\nDo not Force Stop Patched Voice or Stock Google Voice \u2014 Android/HyperOS blocks pushes and the relay until the app is reopened."));
+        card.addView(createNote("Wake-only mode (default): open Stock Voice channels and set incoming calls, texts, and voicemails to Silent. Stock Voice only pokes Morphe MicroG 8 so Patched Voice rings, answers, and records natively. Turn on the Fallback bridge toggle only if you also want Stock Voice proxy rings and message mirroring when MicroG 8 is slow or offline.\n\nBanner fix: tap 'Fix 'Check your settings' banner (Shizuku)' to apply Doze whitelist, background AppOps, active bucket, disable hibernation/auto-revoke, notifications, wake lock, and full-screen intent permissions in one tap. On Xiaomi/HyperOS, also enable Background autostart + Battery: No restrictions for Morphe MicroG 8.\n\nForce-Stop Watchdog: runs as an external UID-2000 shell listener so Force Stopping Patched Voice cannot kill it. After a device reboot, it auto-restarts once Shizuku reconnects."));
 
         return card;
     }
@@ -1090,11 +1127,45 @@ public class PatchSettingsActivity extends Activity {
             styleBadge(tvRelayShizukuBadge, "Not running", false);
         }
 
+        // Force-Stop Watchdog
+        boolean watchdogOn = PatchSettings.isRelayWatchdogEnabled(this);
+        if (tvRelayWatchdogBadge != null) {
+            if (!watchdogOn) {
+                watchdogProbeGen.incrementAndGet();
+                styleNeutralBadge(tvRelayWatchdogBadge, "Off");
+            } else if (!shizukuAuth) {
+                watchdogProbeGen.incrementAndGet();
+                styleBadge(tvRelayWatchdogBadge, "Waiting on Shizuku", false);
+            } else {
+                final int wdProbeId = watchdogProbeGen.incrementAndGet();
+                final Context app = getApplicationContext();
+                Thread wdThread = new Thread(() -> {
+                    final String pid = StockVoiceRelay.getWatchdogPidViaShizuku(app);
+                    mainHandler.post(() -> {
+                        if (wdProbeId != watchdogProbeGen.get() || isFinishing()
+                                || (Build.VERSION.SDK_INT >= 17 && isDestroyed())) {
+                            return;
+                        }
+                        if (pid != null) {
+                            styleBadge(tvRelayWatchdogBadge, "Active (PID " + pid + ")", true);
+                        } else {
+                            styleBadge(tvRelayWatchdogBadge, "Stopped", false);
+                        }
+                    });
+                }, "MorpheWatchdogProbe");
+                wdThread.setDaemon(true);
+                wdThread.start();
+            }
+        }
+
         if (swRelayEnabled != null) {
             swRelayEnabled.setChecked(PatchSettings.isRelaySwitchChecked(this));
         }
         if (swRelayFallbackBridge != null) {
             swRelayFallbackBridge.setChecked(PatchSettings.isRelayFallbackBridgeEnabled(this));
+        }
+        if (swRelayWatchdog != null) {
+            swRelayWatchdog.setChecked(watchdogOn);
         }
         if (swRelayStrictMute != null) {
             swRelayStrictMute.setChecked(PatchSettings.isRelayStrictAudioMuteEnabled(this));
@@ -1367,6 +1438,27 @@ public class PatchSettingsActivity extends Activity {
                 });
     }
 
+    private void runBannerFixSetup() {
+        if (!ShizukuBridge.isRunning(this) || !ShizukuBridge.isAuthorized(this)) {
+            checkShizukuPrompt("Fix 'Check your settings' banner");
+            return;
+        }
+        if (btnRelayBannerFix != null) {
+            btnRelayBannerFix.setEnabled(false);
+            btnRelayBannerFix.setText("Applying banner fix...");
+        }
+        final Context app = getApplicationContext();
+        runRelayBackgroundOp(
+                "Applying call-readiness exemptions...",
+                () -> StockVoiceRelay.applyCallReadinessExemptionsViaShizuku(app),
+                () -> {
+                    if (btnRelayBannerFix != null) {
+                        btnRelayBannerFix.setText("Fix 'Check your settings' banner (Shizuku)");
+                        btnRelayBannerFix.setEnabled(true);
+                    }
+                });
+    }
+
     private void confirmRestoreStockVoice() {
         if (!ShizukuBridge.isRunning(this) || !ShizukuBridge.isAuthorized(this)) {
             checkShizukuPrompt("Restoring Stock Voice defaults");
@@ -1374,7 +1466,7 @@ public class PatchSettingsActivity extends Activity {
         }
         new AlertDialog.Builder(this)
                 .setTitle("Restore Stock Voice defaults?")
-                .setMessage("Resets PLAY_AUDIO, VIBRATE, and USE_FULL_SCREEN_INTENT on stock Google Voice back to default and disables Notification Access for Stock Voice relay.")
+                .setMessage("Resets PLAY_AUDIO, VIBRATE, and USE_FULL_SCREEN_INTENT on stock Google Voice back to default, disables Notification Access for Stock Voice relay, and stops the Shizuku Force-Stop Watchdog if running.")
                 .setPositiveButton("Restore", (d, w) -> {
                     final Context app = getApplicationContext();
                     runRelayBackgroundOp(
@@ -1394,8 +1486,8 @@ public class PatchSettingsActivity extends Activity {
         new AlertDialog.Builder(this)
                 .setTitle("Clean up old v1.0.11 / MicroG 7 exemptions?")
                 .setMessage("Reverts old Doze whitelists, appops, standby buckets, and Xiaomi HyperOS per-app whitelists for legacy MicroG 7 ("
-                        + LEGACY_GMS_PKG + "), and reverts old v1.0.11 appops / HyperOS keys for " + getPackageName()
-                        + " while keeping Patched Voice's standard Android battery allowance intact.\n\nAll other apps are untouched.")
+                        + LEGACY_GMS_PKG + "), and removes old Xiaomi HyperOS keys for " + getPackageName()
+                        + " while keeping Patched Voice's call-readiness exemptions intact.\n\nAll other apps are untouched.")
                 .setPositiveButton("Clean up", (d, w) -> {
                     final Context app = getApplicationContext();
                     runRelayBackgroundOp(
@@ -1611,9 +1703,17 @@ public class PatchSettingsActivity extends Activity {
                 .setTitle("Reset patch settings?")
                 .setMessage("Restores Stock Voice relay delay/toggles, call recording, Debug log, and custom test emergency number back to their patch defaults.")
                 .setPositiveButton("Reset", (d, w) -> {
+                    final Context app = getApplicationContext();
                     PatchSettings.resetAll(this);
                     if (PatchSettings.isRelayPatchInstalled(this)) {
                         StockVoiceRelay.onSettingsChanged(this);
+                        if (ShizukuBridge.isRunning(this) && ShizukuBridge.isAuthorized(this)) {
+                            Thread stopWd = new Thread(
+                                    () -> StockVoiceRelay.stopWatchdogViaShizuku(app),
+                                    "MorpheWatchdogReset");
+                            stopWd.setDaemon(true);
+                            stopWd.start();
+                        }
                     }
                     if (PatchSettings.isDebugLogPatchInstalled(this)) {
                         callVoiceLog("setEnabled", "false");
@@ -1750,6 +1850,15 @@ public class PatchSettingsActivity extends Activity {
         badge.setTextColor(colorDangerText);
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(colorDangerBg);
+        bg.setCornerRadius(dp(8));
+        badge.setBackground(bg);
+    }
+
+    private void styleNeutralBadge(TextView badge, String text) {
+        badge.setText(text);
+        badge.setTextColor(colorTextSecondary);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(colorTonalBg);
         bg.setCornerRadius(dp(8));
         badge.setBackground(bg);
     }

@@ -95,6 +95,7 @@ public final class StockVoiceRelay {
     private static Runnable pendingFallbackTask;
     private static Runnable pendingTestDismissTask;
     private static volatile boolean stockAudioTemporarilyRestored;
+    private static volatile boolean shizukuListenerRegistered;
     private static volatile PowerManager.WakeLock activeWakeLock;
 
     private static final Map<String, MirrorRecord> MIRRORS_BY_STOCK_KEY = new ConcurrentHashMap<>();
@@ -180,6 +181,17 @@ public final class StockVoiceRelay {
         if (context == null) return;
         Context app = context.getApplicationContext();
         appContext = app != null ? app : context;
+        synchronized (CALL_LOCK) {
+            if (!shizukuListenerRegistered) {
+                shizukuListenerRegistered = true;
+                ShizukuBridge.addOnAuthorizedListener(() -> {
+                    Context c = appContext;
+                    if (c != null) {
+                        ensureWatchdogIfEnabledAsync(c);
+                    }
+                });
+            }
+        }
     }
 
     // region Status helpers.
@@ -1111,6 +1123,248 @@ public final class StockVoiceRelay {
         return new OpResult(false, err);
     }
 
+    /**
+     * Applies the exact Android call-readiness exemptions verified to clear Google Voice's
+     * undismissable "Check your settings, you may not be receiving phone calls" banner.
+     */
+    public static OpResult applyCallReadinessExemptionsViaShizuku(Context context) {
+        if (context == null) return new OpResult(false, "Context unavailable");
+        Context ctx = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        if (!ShizukuBridge.isRunning(ctx)) {
+            return new OpResult(false, "Shizuku is not running. Start Shizuku first.");
+        }
+        if (!ShizukuBridge.isAuthorized(ctx)) {
+            return new OpResult(false, "Shizuku is not authorized. Grant permission first.");
+        }
+        String selfPkg = sanitizePackage(ctx.getPackageName());
+        String cmd = "dumpsys deviceidle whitelist +" + selfPkg + " 2>&1; "
+                + "cmd deviceidle except-idle-whitelist +" + selfPkg + " 2>/dev/null; "
+                + "cmd appops set " + selfPkg + " RUN_IN_BACKGROUND allow 2>/dev/null; "
+                + "cmd appops set " + selfPkg + " RUN_ANY_IN_BACKGROUND allow 2>/dev/null; "
+                + "am set-standby-bucket " + selfPkg + " active 2>/dev/null; "
+                + "cmd app_hibernation set-state " + selfPkg + " false 2>/dev/null; "
+                + "cmd appops set " + selfPkg + " AUTO_REVOKE_PERMISSIONS_IF_UNUSED ignore 2>/dev/null; "
+                + "pm grant " + selfPkg + " android.permission.POST_NOTIFICATIONS 2>/dev/null; "
+                + "cmd appops set " + selfPkg + " WAKE_LOCK allow 2>/dev/null; "
+                + "cmd appops set " + selfPkg + " USE_FULL_SCREEN_INTENT allow 2>/dev/null; "
+                + "true";
+        ShizukuBridge.ExecResult res = ShizukuBridge.exec(ctx, new String[]{"sh", "-c", cmd}, CMD_TIMEOUT_MS);
+        if (res.exitCode == 0) {
+            String msg = "Applied call-readiness exemptions & cleared banner requirements for " + selfPkg;
+            record(ctx, msg);
+            return new OpResult(true, msg);
+        }
+        String err = "Banner fix exited " + res.exitCode + (res.output.isEmpty() ? "" : ": " + res.output);
+        record(ctx, err);
+        return new OpResult(false, err);
+    }
+
+    private static String watchdogScriptPath(String selfPkg) {
+        return "/data/local/tmp/morphe_watchdog_" + selfPkg + ".sh";
+    }
+
+    private static String watchdogPidPath(String selfPkg) {
+        return "/data/local/tmp/morphe_watchdog_" + selfPkg + ".pid";
+    }
+
+    /** Returns the active UID-2000 watchdog PID string if running, or null otherwise. */
+    public static String getWatchdogPidViaShizuku(Context context) {
+        if (context == null) return null;
+        Context ctx = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        if (!ShizukuBridge.isRunning(ctx) || !ShizukuBridge.isAuthorized(ctx)) {
+            return null;
+        }
+        String selfPkg = sanitizePackage(ctx.getPackageName());
+        String pidFile = watchdogPidPath(selfPkg);
+        String cmd = "if [ -f '" + pidFile + "' ]; then "
+                + "p=$(cat '" + pidFile + "' 2>/dev/null); "
+                + "if [ -n \"$p\" ] && kill -0 \"$p\" 2>/dev/null "
+                + "&& grep -q 'morphe_watchdog_" + selfPkg + "' \"/proc/$p/cmdline\" 2>/dev/null; then "
+                + "echo \"$p\"; fi; fi";
+        ShizukuBridge.ExecResult res = ShizukuBridge.exec(ctx, new String[]{"sh", "-c", cmd}, 3_000L);
+        if (res.exitCode == 0 && res.output != null) {
+            String trimmed = res.output.trim();
+            if (!trimmed.isEmpty()) {
+                boolean allDigits = true;
+                for (int i = 0; i < trimmed.length(); i++) {
+                    if (!Character.isDigit(trimmed.charAt(i))) {
+                        allDigits = false;
+                        break;
+                    }
+                }
+                if (allDigits) return trimmed;
+            }
+        }
+        return null;
+    }
+
+    public static OpResult startWatchdogViaShizuku(Context context) {
+        if (context == null) return new OpResult(false, "Context unavailable");
+        Context ctx = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        if (!ShizukuBridge.isRunning(ctx)) {
+            return new OpResult(false, "Shizuku is not running. Start Shizuku first.");
+        }
+        if (!ShizukuBridge.isAuthorized(ctx)) {
+            return new OpResult(false, "Shizuku is not authorized. Grant permission first.");
+        }
+        String selfPkg = sanitizePackage(ctx.getPackageName());
+        String gmsPkg = sanitizePackage(PatchSettings.getGmsPackage(ctx));
+        String listener = selfPkg + "/" + StockVoiceRelayService.class.getName();
+        String scriptPath = watchdogScriptPath(selfPkg);
+        String pidPath = watchdogPidPath(selfPkg);
+
+        StringBuilder sb = new StringBuilder();
+        sb.append("SCRIPT='").append(scriptPath).append("'\n");
+        sb.append("PIDFILE='").append(pidPath).append("'\n");
+        sb.append("if [ -f \"$PIDFILE\" ]; then\n");
+        sb.append("  oldp=$(cat \"$PIDFILE\" 2>/dev/null)\n");
+        sb.append("  if [ -n \"$oldp\" ]; then\n");
+        sb.append("    kill -- -\"$oldp\" 2>/dev/null\n");
+        sb.append("    pkill -P \"$oldp\" 2>/dev/null\n");
+        sb.append("    kill \"$oldp\" 2>/dev/null\n");
+        sb.append("  fi\n");
+        sb.append("  rm -f \"$PIDFILE\"\n");
+        sb.append("fi\n");
+        sb.append("sleep 0.2\n");
+        sb.append("cat > \"$SCRIPT\" <<'MORPHE_WD_EOF'\n");
+        sb.append("#!/system/bin/sh\n");
+        sb.append("SELF_PKG='").append(selfPkg).append("'\n");
+        sb.append("GMS_PKG='").append(gmsPkg).append("'\n");
+        sb.append("STOCK_PKG='").append(STOCK_VOICE_PKG).append("'\n");
+        sb.append("LISTENER='").append(listener).append("'\n");
+        sb.append("PIDFILE='").append(pidPath).append("'\n");
+        sb.append("LAST_WAKE=0\n");
+        sb.append("LAST_UNSTOP=0\n\n");
+        sb.append("trap 'trap \"\" TERM INT HUP; if [ \"$(cat \"$PIDFILE\" 2>/dev/null)\" = \"$$\" ]; then rm -f \"$PIDFILE\"; fi; kill 0 2>/dev/null; exit 0' TERM INT HUP\n");
+        sb.append("echo \"$$\" > \"$PIDFILE\"\n\n");
+        sb.append("revive_app() {\n");
+        sb.append("  cmd package unstop --user 0 \"$SELF_PKG\" >/dev/null 2>&1 || cmd package unstop \"$SELF_PKG\" >/dev/null 2>&1\n");
+        sb.append("  cmd package unstop --user 0 \"$GMS_PKG\" >/dev/null 2>&1 || cmd package unstop \"$GMS_PKG\" >/dev/null 2>&1\n");
+        sb.append("  cmd notification allow_listener \"$LISTENER\" >/dev/null 2>&1\n");
+        sb.append("  content call --uri \"content://${SELF_PKG}.shizuku\" --method ping >/dev/null 2>&1\n");
+        sb.append("}\n\n");
+        sb.append("wake_for_call() {\n");
+        sb.append("  now=$(date +%s 2>/dev/null)\n");
+        sb.append("  [ -z \"$now\" ] && now=0\n");
+        sb.append("  if [ $((now - LAST_WAKE)) -lt 4 ]; then\n");
+        sb.append("    return 0\n");
+        sb.append("  fi\n");
+        sb.append("  LAST_WAKE=$now\n");
+        sb.append("  revive_app\n");
+        sb.append("  cmd deviceidle tempwhitelist -d 30000 \"$SELF_PKG\" >/dev/null 2>&1\n");
+        sb.append("  cmd deviceidle tempwhitelist -d 30000 \"$GMS_PKG\" >/dev/null 2>&1\n");
+        sb.append("  am broadcast -a org.microg.gms.gcm.FORCE_TRY_RECONNECT -n \"${GMS_PKG}/org.microg.gms.gcm.TriggerReceiver\" >/dev/null 2>&1\n");
+        sb.append("  am start-service -a org.microg.gms.gcm.mcs.CONNECT -n \"${GMS_PKG}/org.microg.gms.gcm.McsService\" >/dev/null 2>&1\n");
+        sb.append("}\n\n");
+        sb.append("while true; do\n");
+        sb.append("  logcat -b events -T 1 -s notification_enqueue:I am_proc_died:I 2>/dev/null | while IFS= read -r line; do\n");
+        sb.append("    case \"$line\" in\n");
+        sb.append("      *notification_enqueue*\"$STOCK_PKG\"*)\n");
+        sb.append("        wake_for_call\n");
+        sb.append("        ;;\n");
+        sb.append("      *am_proc_died*\"$SELF_PKG\"*)\n");
+        sb.append("        now=$(date +%s 2>/dev/null)\n");
+        sb.append("        [ -z \"$now\" ] && now=0\n");
+        sb.append("        if [ $((now - LAST_UNSTOP)) -ge 10 ]; then\n");
+        sb.append("          LAST_UNSTOP=$now\n");
+        sb.append("          (\n");
+        sb.append("            sleep 1\n");
+        sb.append("            if (dumpsys -t 3 package \"$SELF_PKG\" 2>/dev/null || dumpsys package \"$SELF_PKG\" 2>/dev/null) | grep -q 'User 0:.*stopped=true'; then\n");
+        sb.append("              revive_app\n");
+        sb.append("            fi\n");
+        sb.append("          ) &\n");
+        sb.append("        fi\n");
+        sb.append("        ;;\n");
+        sb.append("    esac\n");
+        sb.append("  done\n");
+        sb.append("  sleep 5\n");
+        sb.append("done\n");
+        sb.append("MORPHE_WD_EOF\n");
+        sb.append("chmod 700 \"$SCRIPT\" 2>/dev/null\n");
+        sb.append("if command -v setsid >/dev/null 2>&1; then\n");
+        sb.append("  setsid sh \"$SCRIPT\" </dev/null >/dev/null 2>&1 &\n");
+        sb.append("else\n");
+        sb.append("  nohup sh \"$SCRIPT\" </dev/null >/dev/null 2>&1 &\n");
+        sb.append("fi\n");
+        sb.append("sleep 0.3\n");
+        sb.append("if [ -f \"$PIDFILE\" ]; then\n");
+        sb.append("  p=$(cat \"$PIDFILE\" 2>/dev/null)\n");
+        sb.append("  if [ -n \"$p\" ] && kill -0 \"$p\" 2>/dev/null; then\n");
+        sb.append("    echo \"PID=$p\"\n");
+        sb.append("  else\n");
+        sb.append("    echo \"FAILED\"\n");
+        sb.append("  fi\n");
+        sb.append("else\n");
+        sb.append("  echo \"FAILED\"\n");
+        sb.append("fi\n");
+
+        ShizukuBridge.ExecResult res = ShizukuBridge.exec(ctx, new String[]{"sh", "-c", sb.toString()}, CMD_TIMEOUT_MS);
+        String out = res.output == null ? "" : res.output;
+        int idx = out.indexOf("PID=");
+        if (res.exitCode == 0 && idx >= 0) {
+            String rawPid = out.substring(idx + 4).trim();
+            int end = 0;
+            while (end < rawPid.length() && Character.isDigit(rawPid.charAt(end))) {
+                end++;
+            }
+            String pid = rawPid.substring(0, end);
+            if (!pid.isEmpty()) {
+                String msg = "Shizuku Force-Stop Watchdog active (PID " + pid + ")";
+                record(ctx, msg);
+                return new OpResult(true, msg);
+            }
+        }
+        String err = "Watchdog start failed (exit " + res.exitCode + ")" + (out.isEmpty() ? "" : ": " + out);
+        record(ctx, err);
+        return new OpResult(false, err);
+    }
+
+    public static OpResult stopWatchdogViaShizuku(Context context) {
+        if (context == null) return new OpResult(false, "Context unavailable");
+        Context ctx = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        if (!ShizukuBridge.isRunning(ctx)) {
+            return new OpResult(false, "Shizuku is not running.");
+        }
+        if (!ShizukuBridge.isAuthorized(ctx)) {
+            return new OpResult(false, "Shizuku is not authorized.");
+        }
+        String selfPkg = sanitizePackage(ctx.getPackageName());
+        String scriptPath = watchdogScriptPath(selfPkg);
+        String pidPath = watchdogPidPath(selfPkg);
+        String cmd = "PIDFILE='" + pidPath + "'; SCRIPT='" + scriptPath + "'; "
+                + "if [ -f \"$PIDFILE\" ]; then "
+                + "p=$(cat \"$PIDFILE\" 2>/dev/null); "
+                + "if [ -n \"$p\" ]; then "
+                + "kill -- -\"$p\" 2>/dev/null; "
+                + "pkill -P \"$p\" 2>/dev/null; "
+                + "kill \"$p\" 2>/dev/null; "
+                + "fi; fi; "
+                + "rm -f \"$PIDFILE\" \"$SCRIPT\"; true";
+        ShizukuBridge.ExecResult res = ShizukuBridge.exec(ctx, new String[]{"sh", "-c", cmd}, CMD_TIMEOUT_MS);
+        if (res.exitCode == 0) {
+            String msg = "Shizuku Force-Stop Watchdog stopped";
+            record(ctx, msg);
+            return new OpResult(true, msg);
+        }
+        return new OpResult(false, "Stop exited " + res.exitCode + (res.output.isEmpty() ? "" : ": " + res.output));
+    }
+
+    public static void ensureWatchdogIfEnabledAsync(Context context) {
+        if (context == null) return;
+        final Context ctx = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        if (!PatchSettings.isRelayWatchdogEnabled(ctx)) return;
+        Thread t = new Thread(() -> {
+            if (!ShizukuBridge.isRunning(ctx) || !ShizukuBridge.isAuthorized(ctx)) {
+                return;
+            }
+            if (getWatchdogPidViaShizuku(ctx) == null) {
+                startWatchdogViaShizuku(ctx);
+            }
+        }, "MorpheWatchdogEnsure");
+        t.setDaemon(true);
+        t.start();
+    }
+
     public static OpResult setStrictAudioMuteViaShizuku(Context context, boolean enable) {
         if (context == null) return new OpResult(false, "Context unavailable");
         Context ctx = context.getApplicationContext() != null ? context.getApplicationContext() : context;
@@ -1175,6 +1429,10 @@ public final class StockVoiceRelay {
         ShizukuBridge.ExecResult res = ShizukuBridge.exec(ctx, new String[]{"sh", "-c", cmd}, CMD_TIMEOUT_MS);
         stockAudioTemporarilyRestored = false;
         PatchSettings.setRelayStrictAudioMuteEnabled(ctx, false);
+        if (PatchSettings.isRelayWatchdogEnabled(ctx) || getWatchdogPidViaShizuku(ctx) != null) {
+            stopWatchdogViaShizuku(ctx);
+        }
+        PatchSettings.setRelayWatchdogEnabled(ctx, false);
         cancelPendingAndDismissFallback(ctx, "Stock Voice restored");
         if (res.exitCode == 0) {
             String msg = "Stock Voice appops and Notification Access restored to defaults";
@@ -1185,8 +1443,8 @@ public final class StockVoiceRelay {
     }
 
     /**
-     * Reverts old v1.0.11 / MicroG 7 keep-alive exemptions for app.revanced.android.gms and this
-     * patched Voice package ONLY, preserving all other apps' settings.
+     * Reverts old v1.0.11 / MicroG 7 keep-alive exemptions for app.revanced.android.gms and old
+     * Xiaomi HyperOS system keys ONLY, preserving Patched Voice's call-readiness exemptions.
      */
     public static OpResult cleanupLegacyV1011ExemptionsViaShizuku(Context context) {
         if (context == null) return new OpResult(false, "Context unavailable");
@@ -1200,7 +1458,6 @@ public final class StockVoiceRelay {
         String selfPkg = sanitizePackage(ctx.getPackageName());
         StringBuilder script = new StringBuilder();
         appendLegacyPkgRevert(script, LEGACY_GMS_PKG);
-        appendLegacyAppOpsRevert(script, selfPkg);
 
         if (PatchSettings.isXiaomiDevice()) {
             script.append("rm_wl() { ")
@@ -1227,7 +1484,7 @@ public final class StockVoiceRelay {
 
         ShizukuBridge.ExecResult res = ShizukuBridge.exec(ctx, new String[]{"sh", "-c", script.toString()}, CMD_TIMEOUT_MS);
         if (res.exitCode == 0) {
-            String msg = "Cleaned up legacy MicroG 7 & v1.0.11 exemptions (kept Patched Voice battery allowance)";
+            String msg = "Cleaned up legacy MicroG 7 & HyperOS keys (preserved Patched Voice call exemptions)";
             record(ctx, msg);
             return new OpResult(true, msg);
         }

@@ -53,6 +53,7 @@ public final class PatchSettings {
     public static final String KEY_RELAY_FALLBACK_BRIDGE = "relay_fallback_bridge_enabled";
     public static final String KEY_RELAY_FALLBACK_DELAY_MS = "relay_fallback_delay_ms";
     public static final String KEY_RELAY_STRICT_MUTE = "relay_strict_audio_mute";
+    public static final String KEY_RELAY_WATCHDOG = "relay_shizuku_watchdog_enabled";
     public static final String KEY_RELAY_LAST_STATUS = "relay_last_status";
     public static final String KEY_RELAY_LAST_TIME = "relay_last_time";
 
@@ -271,6 +272,15 @@ public final class PatchSettings {
 
     public static void setRelayStrictAudioMuteEnabled(Context context, boolean enabled) {
         prefs(context).edit().putBoolean(KEY_RELAY_STRICT_MUTE, enabled).apply();
+    }
+
+    public static boolean isRelayWatchdogEnabled(Context context) {
+        if (context == null) return false;
+        return prefs(context).getBoolean(KEY_RELAY_WATCHDOG, false);
+    }
+
+    public static void setRelayWatchdogEnabled(Context context, boolean enabled) {
+        prefs(context).edit().putBoolean(KEY_RELAY_WATCHDOG, enabled).apply();
     }
 
     public static String getGmsPackage(Context context) {

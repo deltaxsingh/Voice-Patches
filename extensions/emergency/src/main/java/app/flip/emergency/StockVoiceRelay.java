@@ -8,6 +8,8 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Person;
 import android.content.ComponentName;
+import android.content.ContentProviderClient;
+import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
@@ -225,11 +227,74 @@ public final class StockVoiceRelay {
         }
     }
 
+    /**
+     * Probes whether Morphe MicroG 8's content providers can be acquired in the background.
+     * Detects Xiaomi HyperOS autostart blocks or force-stopped MicroG instances.
+     * MUST be called from a background thread (never the UI thread).
+     */
+    @SuppressWarnings("deprecation")
+    public static boolean isMicroGReachable(Context context) {
+        if (context == null) return false;
+        String gmsPkg = PatchSettings.getGmsPackage(context);
+        String[] authorities = {
+                gmsPkg + ".auth.accounts",
+                gmsPkg + ".chimera",
+                gmsPkg + ".gsf.gservices",
+        };
+        PackageManager pm = context.getPackageManager();
+        ContentResolver cr = context.getContentResolver();
+        boolean anyDeclared = false;
+        for (String auth : authorities) {
+            try {
+                if (pm.resolveContentProvider(auth, 0) == null) {
+                    continue;
+                }
+            } catch (Throwable ignored) {
+                continue;
+            }
+            anyDeclared = true;
+            ContentProviderClient client = null;
+            try {
+                client = cr.acquireUnstableContentProviderClient(auth);
+                if (client != null) {
+                    return true;
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "MicroG probe failed for " + auth + ": " + t.getMessage());
+            } finally {
+                if (client != null) {
+                    try {
+                        if (Build.VERSION.SDK_INT >= 24) {
+                            client.close();
+                        } else {
+                            client.release();
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }
+        return !anyDeclared;
+    }
+
     public static void onSettingsChanged(Context context) {
         if (context == null) return;
         init(context);
-        if (!PatchSettings.isRelayEffectivelyEnabled(context)) {
-            cancelPendingAndDismissFallback(context, "Relay paused");
+        boolean relayOn = PatchSettings.isRelayEffectivelyEnabled(context);
+        boolean bridgeOn = PatchSettings.isRelayFallbackBridgeEnabled(context);
+        if (!relayOn || !bridgeOn) {
+            cancelPendingAndDismissFallback(
+                    context,
+                    !relayOn ? "Relay paused" : "Fallback bridge disabled (wake-only mode)");
+            NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) {
+                for (MirrorRecord mr : MIRRORS_BY_STOCK_KEY.values()) {
+                    try {
+                        nm.cancel(mr.mirrorId);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
             MIRRORS_BY_STOCK_KEY.clear();
             MARK_READ_BY_STOCK_KEY.clear();
         }
@@ -277,9 +342,9 @@ public final class StockVoiceRelay {
             }
             if (canceled && ctx != null) {
                 dismissFallbackUi(ctx);
-                releaseWakeLock();
                 record(ctx, "Patched Voice native call active — fallback canceled");
             }
+            releaseWakeLock();
         } catch (Throwable t) {
             Log.e(TAG, "onPatchedIncomingCallStarted error", t);
         }
@@ -400,6 +465,11 @@ public final class StockVoiceRelay {
         }
 
         hideStockNotification(service, sbn, MSG_SNOOZE_MS);
+        nudgeMicroGAndPatchedVoiceAsync(service);
+        if (!PatchSettings.isRelayFallbackBridgeEnabled(service)) {
+            record(service, "Wake-only trigger (message/alert); poked Morphe MicroG 8 & Patched Voice");
+            return;
+        }
         mirrorStockMessageNotification(service, sbn, n, stockKey, title, text);
     }
 
@@ -512,6 +582,12 @@ public final class StockVoiceRelay {
 
         // Kick off non-blocking MicroG 8 wake nudge (zero idle polling — only on real call arrival).
         nudgeMicroGAndPatchedVoiceAsync(service);
+
+        if (!PatchSettings.isRelayFallbackBridgeEnabled(service)) {
+            record(service, "Wake-only trigger (" + title + "); poked Morphe MicroG 8 & Patched Voice");
+            MAIN.postDelayed(StockVoiceRelay::releaseWakeLock, 8_000L);
+            return;
+        }
 
         long delayMs = PatchSettings.getRelayFallbackDelayMs(service);
         final long token;
@@ -1124,7 +1200,7 @@ public final class StockVoiceRelay {
         String selfPkg = sanitizePackage(ctx.getPackageName());
         StringBuilder script = new StringBuilder();
         appendLegacyPkgRevert(script, LEGACY_GMS_PKG);
-        appendLegacyPkgRevert(script, selfPkg);
+        appendLegacyAppOpsRevert(script, selfPkg);
 
         if (PatchSettings.isXiaomiDevice()) {
             script.append("rm_wl() { ")
@@ -1151,18 +1227,22 @@ public final class StockVoiceRelay {
 
         ShizukuBridge.ExecResult res = ShizukuBridge.exec(ctx, new String[]{"sh", "-c", script.toString()}, CMD_TIMEOUT_MS);
         if (res.exitCode == 0) {
-            String msg = "Cleaned up legacy v1.0.11 / MicroG 7 exemptions for " + LEGACY_GMS_PKG + " & " + selfPkg;
+            String msg = "Cleaned up legacy MicroG 7 & v1.0.11 exemptions (kept Patched Voice battery allowance)";
             record(ctx, msg);
             return new OpResult(true, msg);
         }
         return new OpResult(false, "Cleanup exited " + res.exitCode + (res.output.isEmpty() ? "" : ": " + res.output));
     }
 
-    private static void appendLegacyPkgRevert(StringBuilder sb, String pkg) {
+    private static void appendLegacyAppOpsRevert(StringBuilder sb, String pkg) {
         sb.append("cmd appops set ").append(pkg).append(" RUN_IN_BACKGROUND default 2>/dev/null; ");
         sb.append("cmd appops set ").append(pkg).append(" RUN_ANY_IN_BACKGROUND default 2>/dev/null; ");
         sb.append("cmd appops set ").append(pkg).append(" WAKE_LOCK default 2>/dev/null; ");
         sb.append("cmd appops set ").append(pkg).append(" START_FOREGROUND default 2>/dev/null; ");
+    }
+
+    private static void appendLegacyPkgRevert(StringBuilder sb, String pkg) {
+        appendLegacyAppOpsRevert(sb, pkg);
         sb.append("dumpsys deviceidle whitelist -").append(pkg).append(" >/dev/null 2>&1; ");
         sb.append("cmd deviceidle except-idle-whitelist -").append(pkg).append(" >/dev/null 2>&1; ");
         sb.append("am set-standby-bucket ").append(pkg).append(" working_set 2>/dev/null; ");

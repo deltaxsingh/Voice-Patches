@@ -61,7 +61,6 @@ public class VoiceLog extends ContentProvider {
             "CallForeground",
             "CallStyle",
             "BAL_BLOCK",
-            "trampoline",
     };
 
     private static final String[] PROTECTED_TOKENS = {
@@ -150,6 +149,9 @@ public class VoiceLog extends ContentProvider {
             "PowerRankHelperHolder",
             "MiuiFreeform",
             "MiuiMultiWindow",
+            // Misc camera / install-time noise
+            "CameraProviderManager",
+            "reported as REPLACED, but missing application info",
     };
 
     private static volatile Object activeShizukuProcess;

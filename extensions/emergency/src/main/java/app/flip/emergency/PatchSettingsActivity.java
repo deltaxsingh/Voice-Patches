@@ -40,6 +40,7 @@ import android.widget.Toast;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * In-app Patch Settings screen for Morphe Google Voice patches.
@@ -55,11 +56,12 @@ public class PatchSettingsActivity extends Activity {
     private static final int REQ_READ_CONTACTS = 9206;
     private static final int REQ_STORAGE = 9207;
 
-    private static final long[] RELAY_DELAY_PRESETS_MS = {0L, 1_000L, 2_000L, 3_000L};
+    private static final long[] RELAY_DELAY_PRESETS_MS = {0L, 1_000L, 2_000L, 3_000L, 5_000L};
     private static final String LEGACY_GMS_PKG = "app.revanced.android.gms";
     private static final String MICROG_DOWNLOAD_URL = "https://morphe.software/microg";
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final AtomicInteger microGProbeGen = new AtomicInteger(0);
     private boolean darkMode;
     private boolean suppressListeners;
 
@@ -98,12 +100,18 @@ public class PatchSettingsActivity extends Activity {
     private TextView tvRelayListenerBadge;
     private TextView tvRelayFsiBadge;
     private TextView tvRelayShizukuBadge;
+    private LinearLayout boxMicroGWarning;
+    private TextView tvMicroGWarningText;
     private TextView tvRelayLegacyWarning;
     private Switch swRelayEnabled;
+    private Switch swRelayFallbackBridge;
+    private LinearLayout rowRelayDelay;
+    private Button btnRelayDelay;
     private Switch swRelayStrictMute;
     private TextView tvRelayDelay;
     private TextView tvRelayLast;
     private Button btnRelaySetup;
+    private Button btnTestCall;
     private Button btnRelayRestore;
     private Button btnRelayCleanupLegacy;
 
@@ -586,6 +594,48 @@ public class PatchSettingsActivity extends Activity {
         tvRelayShizukuBadge = addHealthRow(healthBox, "Shizuku");
         card.addView(healthBox);
 
+        boxMicroGWarning = new LinearLayout(this);
+        boxMicroGWarning.setOrientation(LinearLayout.VERTICAL);
+        boxMicroGWarning.setPadding(dp(10), dp(8), dp(10), dp(8));
+        GradientDrawable mgWarnBg = new GradientDrawable();
+        mgWarnBg.setColor(colorDangerBg);
+        mgWarnBg.setCornerRadius(dp(10));
+        boxMicroGWarning.setBackground(mgWarnBg);
+        LinearLayout.LayoutParams mgwLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        mgwLp.bottomMargin = dp(8);
+        boxMicroGWarning.setLayoutParams(mgwLp);
+
+        tvMicroGWarningText = new TextView(this);
+        tvMicroGWarningText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        tvMicroGWarningText.setTextColor(colorDangerText);
+        boxMicroGWarning.addView(tvMicroGWarningText);
+
+        LinearLayout mgBtnRow = new LinearLayout(this);
+        mgBtnRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams mgbLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        mgbLp.topMargin = dp(6);
+        mgBtnRow.setLayoutParams(mgbLp);
+
+        Button btnMgAppInfo = createStyledButton("Morphe MicroG App Info", colorCard, colorDangerText);
+        LinearLayout.LayoutParams mgiLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        mgiLp.rightMargin = dp(8);
+        btnMgAppInfo.setLayoutParams(mgiLp);
+        btnMgAppInfo.setOnClickListener(v -> openAppDetails(PatchSettings.getGmsPackage(this)));
+
+        Button btnMgOpen = createStyledButton("Open MicroG", colorCard, colorTextPrimary);
+        btnMgOpen.setLayoutParams(new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        btnMgOpen.setOnClickListener(v -> openMicroG());
+
+        mgBtnRow.addView(btnMgAppInfo);
+        mgBtnRow.addView(btnMgOpen);
+        boxMicroGWarning.addView(mgBtnRow);
+        boxMicroGWarning.setVisibility(View.GONE);
+        card.addView(boxMicroGWarning);
+
         tvRelayLegacyWarning = new TextView(this);
         tvRelayLegacyWarning.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         tvRelayLegacyWarning.setTextColor(colorWarnText);
@@ -616,11 +666,24 @@ public class PatchSettingsActivity extends Activity {
 
         card.addView(buildDivider());
 
+        swRelayFallbackBridge = addSwitchRow(card,
+                "Stock Voice fallback bridge (opt-in)",
+                "OFF (default): Wake-only mode \u2014 Stock Voice only wakes Morphe MicroG 8 so Patched Voice rings, answers, and records natively. ON: Also ring via Stock Voice proxy if Patched Voice hasn't rung in time, and mirror Stock texts/voicemails.",
+                (btn, checked) -> {
+                    if (suppressListeners) return;
+                    PatchSettings.setRelayFallbackBridgeEnabled(this, checked);
+                    StockVoiceRelay.onSettingsChanged(this);
+                    updateRelayFallbackSubStates();
+                    refreshRelaySection();
+                });
+
+        card.addView(buildDivider());
+
         // Fallback wait delay picker
-        LinearLayout delayRow = new LinearLayout(this);
-        delayRow.setOrientation(LinearLayout.HORIZONTAL);
-        delayRow.setGravity(Gravity.CENTER_VERTICAL);
-        delayRow.setPadding(0, dp(8), 0, dp(8));
+        rowRelayDelay = new LinearLayout(this);
+        rowRelayDelay.setOrientation(LinearLayout.HORIZONTAL);
+        rowRelayDelay.setGravity(Gravity.CENTER_VERTICAL);
+        rowRelayDelay.setPadding(0, dp(8), 0, dp(8));
 
         LinearLayout delayTextCol = new LinearLayout(this);
         delayTextCol.setOrientation(LinearLayout.VERTICAL);
@@ -640,11 +703,11 @@ public class PatchSettingsActivity extends Activity {
         tvRelayDelay.setTextColor(colorTextSecondary);
         delayTextCol.addView(tvRelayDelay);
 
-        Button delayBtn = createActionButton("Change", false);
-        delayBtn.setOnClickListener(v -> showRelayDelayPickerDialog());
-        delayRow.addView(delayTextCol);
-        delayRow.addView(delayBtn);
-        card.addView(delayRow);
+        btnRelayDelay = createActionButton("Change", false);
+        btnRelayDelay.setOnClickListener(v -> showRelayDelayPickerDialog());
+        rowRelayDelay.addView(delayTextCol);
+        rowRelayDelay.addView(btnRelayDelay);
+        card.addView(rowRelayDelay);
 
         card.addView(buildDivider());
 
@@ -692,7 +755,7 @@ public class PatchSettingsActivity extends Activity {
         btnChannels.setLayoutParams(cLp);
         btnChannels.setOnClickListener(v -> openStockVoiceNotificationSettings());
 
-        Button btnTestCall = createActionButton("Test Relay call UI", false);
+        btnTestCall = createActionButton("Test Relay call UI", false);
         btnTestCall.setLayoutParams(new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         btnTestCall.setOnClickListener(v -> StockVoiceRelay.triggerTestIncomingCall(this));
@@ -717,7 +780,7 @@ public class PatchSettingsActivity extends Activity {
         btnRelayCleanupLegacy.setOnClickListener(v -> confirmCleanupLegacyExemptions());
         card.addView(btnRelayCleanupLegacy);
 
-        card.addView(createNote("Recommended silent-channel setup: open Stock Voice channels and set incoming calls, texts, and voicemails to Silent. Stock Voice stays quiet while Patched Voice wakes first (preserving Call Recording) and rings as fallback if needed.\n\nDo not Force Stop Patched Voice or Stock Google Voice \u2014 Android/HyperOS blocks pushes and the relay until the app is reopened. Swipe from Recents or lock the screen to test."));
+        card.addView(createNote("Wake-only mode (default): open Stock Voice channels and set incoming calls, texts, and voicemails to Silent. Stock Voice only pokes Morphe MicroG 8 so Patched Voice rings, answers, and records natively. Turn on the Fallback bridge toggle only if you also want Stock Voice proxy rings and message mirroring when MicroG 8 is slow or offline.\n\nKeep Patched Voice on standard Android Unrestricted battery / Allow background usage (so Google Voice doesn't show 'Check your settings'). On Xiaomi/HyperOS, enable Background autostart + Battery: No restrictions for Morphe MicroG 8.\n\nDo not Force Stop Patched Voice or Stock Google Voice \u2014 Android/HyperOS blocks pushes and the relay until the app is reopened."));
 
         return card;
     }
@@ -940,10 +1003,49 @@ public class PatchSettingsActivity extends Activity {
         if (tvRelayMicroGBadge == null) return;
 
         // Morphe MicroG 8
-        String gmsPkg = PatchSettings.getGmsPackage(this);
-        String gmsVer = getAppVersionName(gmsPkg);
-        boolean gmsOk = gmsVer != null;
-        styleBadge(tvRelayMicroGBadge, gmsOk ? ("v" + gmsVer) : "Missing", gmsOk);
+        final String gmsPkg = PatchSettings.getGmsPackage(this);
+        final String gmsVer = getAppVersionName(gmsPkg);
+        final boolean gmsOk = gmsVer != null;
+        if (!gmsOk) {
+            microGProbeGen.incrementAndGet();
+            styleBadge(tvRelayMicroGBadge, "Missing", false);
+            if (boxMicroGWarning != null) boxMicroGWarning.setVisibility(View.GONE);
+        } else {
+            styleBadge(tvRelayMicroGBadge, "v" + gmsVer, true);
+            final int probeId = microGProbeGen.incrementAndGet();
+            final Context app = getApplicationContext();
+            Thread probeThread = new Thread(() -> {
+                final boolean reachable = StockVoiceRelay.isMicroGReachable(app);
+                mainHandler.post(() -> {
+                    if (probeId != microGProbeGen.get() || isFinishing()
+                            || (Build.VERSION.SDK_INT >= 17 && isDestroyed())) {
+                        return;
+                    }
+                    if (!reachable) {
+                        styleDangerBadge(tvRelayMicroGBadge, "Stopped / blocked");
+                        if (tvPermMicroGBadge != null) {
+                            styleDangerBadge(tvPermMicroGBadge, "Stopped / blocked");
+                        }
+                        if (boxMicroGWarning != null && tvMicroGWarningText != null) {
+                            tvMicroGWarningText.setText("Morphe MicroG 8 is installed but not responding in the background. "
+                                    + "Open Morphe MicroG and set Background autostart + Battery: No restrictions, "
+                                    + "otherwise Patched Voice will show 'Network issue'.");
+                            boxMicroGWarning.setVisibility(View.VISIBLE);
+                        }
+                    } else {
+                        styleBadge(tvRelayMicroGBadge, "v" + gmsVer, true);
+                        if (tvPermMicroGBadge != null) {
+                            styleBadge(tvPermMicroGBadge, "v" + gmsVer, true);
+                        }
+                        if (boxMicroGWarning != null) {
+                            boxMicroGWarning.setVisibility(View.GONE);
+                        }
+                    }
+                });
+            }, "MorpheMicroGProbe");
+            probeThread.setDaemon(true);
+            probeThread.start();
+        }
 
         // Legacy MicroG 7 warning
         boolean legacyInstalled = getAppVersionName(LEGACY_GMS_PKG) != null;
@@ -991,9 +1093,13 @@ public class PatchSettingsActivity extends Activity {
         if (swRelayEnabled != null) {
             swRelayEnabled.setChecked(PatchSettings.isRelaySwitchChecked(this));
         }
+        if (swRelayFallbackBridge != null) {
+            swRelayFallbackBridge.setChecked(PatchSettings.isRelayFallbackBridgeEnabled(this));
+        }
         if (swRelayStrictMute != null) {
             swRelayStrictMute.setChecked(PatchSettings.isRelayStrictAudioMuteEnabled(this));
         }
+        updateRelayFallbackSubStates();
         if (tvRelayDelay != null) {
             long delayMs = PatchSettings.getRelayFallbackDelayMs(this);
             tvRelayDelay.setText(formatRelayDelay(delayMs));
@@ -1009,11 +1115,31 @@ public class PatchSettingsActivity extends Activity {
         }
     }
 
+    private void updateRelayFallbackSubStates() {
+        boolean bridgeOn = PatchSettings.isRelayFallbackBridgeEnabled(this);
+        float alpha = bridgeOn ? 1.0f : 0.45f;
+        if (rowRelayDelay != null) {
+            rowRelayDelay.setAlpha(alpha);
+        }
+        if (btnRelayDelay != null) {
+            btnRelayDelay.setEnabled(bridgeOn);
+        }
+        if (swRelayStrictMute != null) {
+            swRelayStrictMute.setEnabled(bridgeOn);
+            swRelayStrictMute.setAlpha(alpha);
+        }
+        if (btnTestCall != null) {
+            btnTestCall.setEnabled(bridgeOn);
+            btnTestCall.setAlpha(alpha);
+        }
+    }
+
     private static String formatRelayDelay(long ms) {
         if (ms <= 0L) return "Instant (0s) \u2014 ring immediately";
         if (ms == 1_000L) return "1 second";
-        if (ms == 2_000L) return "2 seconds (default)";
-        if (ms == 3_000L) return "3 seconds";
+        if (ms == 2_000L) return "2 seconds";
+        if (ms == 3_000L) return "3 seconds (default)";
+        if (ms == 5_000L) return "5 seconds";
         return (ms / 1000L) + " seconds";
     }
 
@@ -1267,8 +1393,9 @@ public class PatchSettingsActivity extends Activity {
         }
         new AlertDialog.Builder(this)
                 .setTitle("Clean up old v1.0.11 / MicroG 7 exemptions?")
-                .setMessage("Reverts old Doze whitelists, appops (RUN_IN_BACKGROUND, RUN_ANY_IN_BACKGROUND, WAKE_LOCK, START_FOREGROUND), standby buckets, and Xiaomi HyperOS per-app whitelists for ONLY "
-                        + LEGACY_GMS_PKG + " and " + getPackageName() + ".\n\nAll other apps are untouched.")
+                .setMessage("Reverts old Doze whitelists, appops, standby buckets, and Xiaomi HyperOS per-app whitelists for legacy MicroG 7 ("
+                        + LEGACY_GMS_PKG + "), and reverts old v1.0.11 appops / HyperOS keys for " + getPackageName()
+                        + " while keeping Patched Voice's standard Android battery allowance intact.\n\nAll other apps are untouched.")
                 .setPositiveButton("Clean up", (d, w) -> {
                     final Context app = getApplicationContext();
                     runRelayBackgroundOp(
@@ -1614,6 +1741,15 @@ public class PatchSettingsActivity extends Activity {
         badge.setTextColor(ok ? colorOkText : colorWarnText);
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(ok ? colorOkBg : colorWarnBg);
+        bg.setCornerRadius(dp(8));
+        badge.setBackground(bg);
+    }
+
+    private void styleDangerBadge(TextView badge, String text) {
+        badge.setText(text);
+        badge.setTextColor(colorDangerText);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(colorDangerBg);
         bg.setCornerRadius(dp(8));
         badge.setBackground(bg);
     }

@@ -50,6 +50,7 @@ public final class PatchSettings {
     // Stock Voice relay settings
     public static final String KEY_RELAY_USER_OVERRIDE = "relay_user_override";
     public static final String KEY_RELAY_ENABLED = "relay_enabled";
+    public static final String KEY_RELAY_FALLBACK_BRIDGE = "relay_fallback_bridge_enabled";
     public static final String KEY_RELAY_FALLBACK_DELAY_MS = "relay_fallback_delay_ms";
     public static final String KEY_RELAY_STRICT_MUTE = "relay_strict_audio_mute";
     public static final String KEY_RELAY_LAST_STATUS = "relay_last_status";
@@ -68,7 +69,7 @@ public final class PatchSettings {
     static final String META_RELAY_GMS_PACKAGE = "app.flip.relay.GMS_PACKAGE";
 
     static final String DEFAULT_GMS_PACKAGE = "app.morphe.android.gms";
-    public static final long DEFAULT_RELAY_FALLBACK_DELAY_MS = 2_000L;
+    public static final long DEFAULT_RELAY_FALLBACK_DELAY_MS = 3_000L;
 
     private static final String SHORTCUT_ID = "morphe_patch_settings";
     private static final String FAB_TAG = "morphe_patch_settings_fab";
@@ -238,17 +239,26 @@ public final class PatchSettings {
                 .apply();
     }
 
+    public static boolean isRelayFallbackBridgeEnabled(Context context) {
+        if (context == null) return false;
+        return prefs(context).getBoolean(KEY_RELAY_FALLBACK_BRIDGE, false);
+    }
+
+    public static void setRelayFallbackBridgeEnabled(Context context, boolean enabled) {
+        prefs(context).edit().putBoolean(KEY_RELAY_FALLBACK_BRIDGE, enabled).apply();
+    }
+
     public static long getRelayFallbackDelayMs(Context context) {
         if (context == null) return DEFAULT_RELAY_FALLBACK_DELAY_MS;
         long val = prefs(context).getLong(KEY_RELAY_FALLBACK_DELAY_MS, DEFAULT_RELAY_FALLBACK_DELAY_MS);
-        if (val == 0L || val == 1_000L || val == 2_000L || val == 3_000L) {
+        if (val == 0L || val == 1_000L || val == 2_000L || val == 3_000L || val == 5_000L) {
             return val;
         }
         return DEFAULT_RELAY_FALLBACK_DELAY_MS;
     }
 
     public static void setRelayFallbackDelayMs(Context context, long delayMs) {
-        long safe = (delayMs == 0L || delayMs == 1_000L || delayMs == 2_000L || delayMs == 3_000L)
+        long safe = (delayMs == 0L || delayMs == 1_000L || delayMs == 2_000L || delayMs == 3_000L || delayMs == 5_000L)
                 ? delayMs
                 : DEFAULT_RELAY_FALLBACK_DELAY_MS;
         prefs(context).edit().putLong(KEY_RELAY_FALLBACK_DELAY_MS, safe).apply();

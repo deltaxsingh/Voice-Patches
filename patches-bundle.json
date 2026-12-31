@@ -1,7 +1,7 @@
 {
-  "created_at": "2026-12-31T11:07:45",
-  "description": "fix: detect Force Stop and am_kill in Native Watchdog v2, auto-upgrade running watchdog, and tighten VoiceLog",
-  "download_url": "https://github.com/deltaxsingh/Voice-Patches/releases/download/v1.0.21/patches-1.0.21.mpp",
+  "created_at": "2026-12-31T11:41:46",
+  "description": "fix: Watchdog v3 persistent log, WakeReceiver fallback, unconditional Force-Stop heal, and Stock Voice snapshot",
+  "download_url": "https://github.com/deltaxsingh/Voice-Patches/releases/download/v1.0.22/patches-1.0.22.mpp",
   "signature_download_url": "",
-  "version": "1.0.21"
+  "version": "1.0.22"
 }

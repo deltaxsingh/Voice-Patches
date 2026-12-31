@@ -1,5 +1,7 @@
 package app.flip.voicelog;
 
+import android.Manifest;
+import android.app.AppOpsManager;
 import android.content.ContentProvider;
 import android.content.ContentResolver;
 import android.content.ContentValues;
@@ -52,21 +54,30 @@ public class VoiceLog extends ContentProvider {
 
     private static final String[] LOGCAT_CMD = new String[]{"logcat", "-v", "threadtime", "-T", "2000"};
 
-    private static final String[] INCLUDE_TOKENS = {
+    private static final String[] ALWAYS_INCLUDE_TOKENS = {
             "Morphe",
+            "MorpheReliability",
+            "MorpheVoiceLog",
+            "MorpheCallStyleGuard",
             "GmsGcm",
             "McsService",
             "GmsGcmTrigger",
-            "BroadcastQueueInjector",
-            "GreezeManager",
-            "SwipeUpClean",
-            "MorpheReliability",
             "googlevoice",
             "VoipConnection",
-            "FirebaseMessaging",
             "CallForeground",
             "CallStyle",
             "BAL_BLOCK",
+    };
+
+    private static final String[] SCOPED_INCLUDE_TOKENS = {
+            "GreezeManager",
+            "BroadcastQueueInjector",
+            "SwipeUpClean",
+            "FirebaseMessaging",
+            "ActivityManager",
+            "Telecom",
+            "PermissionManager",
+            "AppOps",
     };
 
     private static final String[] PROTECTED_TOKENS = {
@@ -145,6 +156,11 @@ public class VoiceLog extends ContentProvider {
             "GameBoosterService",
             "ProcessMonitor",
             "SSRU-RUS",
+            "SSRU-CpuResourceTracker",
+            "MIPOWERHALSERVICE-NETLINK",
+            "Unexpected non-cached process",
+            "GreezeManager: can not found",
+            "Calling a method in the system process without a qualified user",
             "HyperComm_AppMonitor",
             "PerfEngineController",
             "hyper_launcher_app",
@@ -156,6 +172,17 @@ public class VoiceLog extends ContentProvider {
             "PowerRankHelperHolder",
             "MiuiFreeform",
             "MiuiMultiWindow",
+            // GMS / network / third-party spam
+            "SpoofUtils: package name of",
+            "PhenotypeService:",
+            "ClearcutLoggerService:",
+            "WifiNetworkFactory",
+            "UntrustedWifiNetworkFactory",
+            "OemPaidWifiNetworkFactory",
+            "MultiInternetWifiNetworkFactory",
+            "StatsigNetwork",
+            "Permutive",
+            "Braze v",
             // Misc camera / install-time noise
             "CameraProviderManager",
             "reported as REPLACED, but missing application info",
@@ -349,6 +376,81 @@ public class VoiceLog extends ContentProvider {
         return false;
     }
 
+    private static boolean isOwnOrMicroGLine(String line, String myUidStr, String myAppIdTag) {
+        return line.contains("googlevoice")
+                || line.contains("morphe")
+                || line.contains(myUidStr)
+                || (myAppIdTag != null && line.contains(myAppIdTag));
+    }
+
+    private static boolean shouldIncludeLine(String line, String myUidStr, String myAppIdTag) {
+        if (containsAny(line, ALWAYS_INCLUDE_TOKENS)) {
+            return true;
+        }
+        return containsAny(line, SCOPED_INCLUDE_TOKENS) && isOwnOrMicroGLine(line, myUidStr, myAppIdTag);
+    }
+
+    @SuppressWarnings("deprecation")
+    private static String checkPermEntry(Context context, String perm, String label, AppOpsManager aom, boolean includeOp) {
+        boolean granted = Build.VERSION.SDK_INT < 23;
+        if (!granted) {
+            try {
+                granted = context.checkSelfPermission(perm) == PackageManager.PERMISSION_GRANTED;
+            } catch (Throwable ignored) {
+            }
+        }
+        StringBuilder entry = new StringBuilder(label).append('=').append(granted ? "ok" : "DENIED");
+        if (includeOp && aom != null && Build.VERSION.SDK_INT >= 23) {
+            try {
+                String op = AppOpsManager.permissionToOp(perm);
+                if (op != null && !op.isEmpty()) {
+                    int mode = Build.VERSION.SDK_INT >= 29
+                            ? aom.unsafeCheckOpRawNoThrow(op, Process.myUid(), context.getPackageName())
+                            : aom.checkOpNoThrow(op, Process.myUid(), context.getPackageName());
+                    String modeLabel;
+                    if (mode == AppOpsManager.MODE_ALLOWED) modeLabel = "allowed";
+                    else if (mode == AppOpsManager.MODE_IGNORED) modeLabel = "ignored";
+                    else if (mode == AppOpsManager.MODE_ERRORED) modeLabel = "errored";
+                    else if (mode == AppOpsManager.MODE_DEFAULT) modeLabel = "default";
+                    else if (Build.VERSION.SDK_INT >= 29 && mode == AppOpsManager.MODE_FOREGROUND) modeLabel = "foreground";
+                    else modeLabel = "mode=" + mode;
+                    entry.append('(').append(modeLabel).append(')');
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return entry.toString();
+    }
+
+    private static String buildPermissionHeader(Context context) {
+        AppOpsManager aom = null;
+        if (Build.VERSION.SDK_INT >= 23) {
+            try {
+                aom = (AppOpsManager) context.getSystemService(Context.APP_OPS_SERVICE);
+            } catch (Throwable ignored) {
+            }
+        }
+        StringBuilder sb = new StringBuilder("Permissions: ");
+        sb.append(checkPermEntry(context, Manifest.permission.RECORD_AUDIO, "RECORD_AUDIO", aom, true));
+        sb.append(", ").append(checkPermEntry(context, Manifest.permission.CALL_PHONE, "CALL_PHONE", aom, false));
+        sb.append(", ").append(checkPermEntry(context, Manifest.permission.READ_PHONE_STATE, "READ_PHONE_STATE", aom, true));
+        if (Build.VERSION.SDK_INT >= 26) {
+            sb.append(", ").append(checkPermEntry(context, "android.permission.READ_PHONE_NUMBERS", "READ_PHONE_NUMBERS", aom, false));
+        }
+        if (Build.VERSION.SDK_INT >= 33) {
+            sb.append(", ").append(checkPermEntry(context, "android.permission.POST_NOTIFICATIONS", "POST_NOTIFICATIONS", aom, false));
+        }
+        @SuppressWarnings("deprecation")
+        String processOutgoing = Manifest.permission.PROCESS_OUTGOING_CALLS;
+        sb.append(", ").append(checkPermEntry(context, processOutgoing, "PROCESS_OUTGOING_CALLS", aom, false));
+        if (Build.VERSION.SDK_INT >= 31) {
+            sb.append(", ").append(checkPermEntry(context, "android.permission.BLUETOOTH_CONNECT", "BLUETOOTH_CONNECT", aom, false));
+        }
+        sb.append(", ").append(checkPermEntry(context, Manifest.permission.READ_CONTACTS, "READ_CONTACTS", aom, false));
+        sb.append('\n');
+        return sb.toString();
+    }
+
     private static boolean isCrashBurstTrigger(String line) {
         return line.contains("FATAL EXCEPTION")
                 || line.contains("E AndroidRuntime:")
@@ -417,7 +519,8 @@ public class VoiceLog extends ContentProvider {
 
             String header = "Morphe Voice logcat (" + activeCaptureMode + "), pid " + Process.myPid()
                     + ", " + Build.MANUFACTURER + " " + Build.MODEL
-                    + ", Android " + Build.VERSION.RELEASE + " (SDK " + Build.VERSION.SDK_INT + ")\n";
+                    + ", Android " + Build.VERSION.RELEASE + " (SDK " + Build.VERSION.SDK_INT + ")\n"
+                    + buildPermissionHeader(context);
             byte[] headerBytes = header.getBytes(StandardCharsets.UTF_8);
             synchronized (OUT_LOCK) {
                 out.write(headerBytes);
@@ -426,6 +529,10 @@ public class VoiceLog extends ContentProvider {
             Log.w(TAG, "Debug log capture started (" + activeCaptureMode + "): Downloads/" + name);
 
             boolean filterShizuku = shizukuProc != null;
+            int myUid = Process.myUid();
+            String myUidStr = String.valueOf(myUid);
+            int appId = myUid % 100000;
+            String myAppIdTag = appId >= 10000 ? ("u0a" + (appId - 10000)) : null;
             int crashBurstLines = 0;
             long crashBurstUntilMs = 0L;
 
@@ -441,7 +548,7 @@ public class VoiceLog extends ContentProvider {
                         crashBurstUntilMs = now + 2000L;
                     } else if (crashBurstLines > 0 && now <= crashBurstUntilMs && isCrashContinuation(line)) {
                         crashBurstLines--;
-                    } else if (!containsAny(line, INCLUDE_TOKENS)) {
+                    } else if (!shouldIncludeLine(line, myUidStr, myAppIdTag)) {
                         continue;
                     } else if (!containsAny(line, PROTECTED_TOKENS) && containsAny(line, EXCLUDE_TOKENS)) {
                         continue;

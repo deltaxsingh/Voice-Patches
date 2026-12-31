@@ -132,8 +132,9 @@ public class ShizukuBinderProvider extends ContentProvider {
                         || !PatchSettings.isEmergencyEnabled(activity)) {
                     return false;
                 }
-                if (activity.checkSelfPermission(Manifest.permission.CALL_PHONE)
-                        == PackageManager.PERMISSION_GRANTED) {
+                java.util.List<String> missingPhone =
+                        CallReliabilityManager.getMissingPhoneGroupPermissions(activity);
+                if (missingPhone.isEmpty()) {
                     return false;
                 }
                 SharedPreferences prefs = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
@@ -143,17 +144,16 @@ public class ShizukuBinderProvider extends ContentProvider {
                 }
                 promptedCallPhoneThisSession = true;
                 prefs.edit().putLong(KEY_ASKED_CALL_PHONE, now).apply();
+                final String[] toRequest = missingPhone.toArray(new String[0]);
                 try {
                     new AlertDialog.Builder(activity)
-                            .setTitle("Allow emergency calling")
-                            .setMessage("Google Voice is set up as a Phone app. Allowing Phone permission lets "
-                                    + "it place 911 and other emergency calls directly over your cellular network "
-                                    + "without delay.")
+                            .setTitle("Allow Phone permissions")
+                            .setMessage("Google Voice needs all Phone permissions (calling, phone state, and "
+                                    + "phone numbers) to receive incoming calls and place 911 / emergency calls "
+                                    + "directly over your cellular network without delay.")
                             .setPositiveButton("Allow", (d, w) -> {
                                 try {
-                                    activity.requestPermissions(
-                                            new String[]{Manifest.permission.CALL_PHONE},
-                                            REQ_CALL_PHONE);
+                                    activity.requestPermissions(toRequest, REQ_CALL_PHONE);
                                 } catch (Throwable t) {
                                     openAppSettings(activity);
                                 }
@@ -162,7 +162,7 @@ public class ShizukuBinderProvider extends ContentProvider {
                             .show();
                     return true;
                 } catch (Throwable t) {
-                    Log.e(TAG, "Could not show CALL_PHONE prompt", t);
+                    Log.e(TAG, "Could not show Phone permissions prompt", t);
                     return false;
                 }
             }

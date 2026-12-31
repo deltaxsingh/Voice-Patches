@@ -1,18 +1,23 @@
 package app.flip.emergency;
 
+import android.Manifest;
+import android.app.AppOpsManager;
 import android.app.NotificationManager;
 import android.content.ContentProviderClient;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.PermissionInfo;
 import android.os.Build;
 import android.os.PowerManager;
+import android.os.Process;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.Log;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -25,6 +30,7 @@ import java.util.concurrent.atomic.AtomicLong;
  *    full-screen intent, and exact-alarm exemptions for both Patched Voice and Morphe MicroG 8.
  *  - On Xiaomi HyperOS devices, also maintains appops 10008 (autostart) / 10021 (bg popup),
  *    MILLET_NO_RESTRICT_APP, com.miui.game.allowlist, and aurogon_enable (broadcastctrl).
+ *  - Audits and grants all declared runtime permissions (fixing partial PHONE-group grants).
  *  - Automatically cleans up leftover v1.0.15/16 Stock Voice mutes and NotificationListener.
  *  - Manages a zero-polling UID-2000 Shizuku Native Watchdog that only revives genuinely
  *    force-stopped Patched Voice or dead/stopped Morphe MicroG 8 :persistent push processes.
@@ -38,6 +44,52 @@ public final class CallReliabilityManager {
     public static final String MIN_RECOMMENDED_MICROG = "8.0.2";
     public static final String MICROG_RELEASES_URL =
             "https://github.com/MorpheApp/morphe-microg/releases/latest";
+
+    private static final String PERM_READ_PHONE_NUMBERS = "android.permission.READ_PHONE_NUMBERS";
+    private static final String PERM_ANSWER_PHONE_CALLS = "android.permission.ANSWER_PHONE_CALLS";
+    private static final String PERM_POST_NOTIFICATIONS = "android.permission.POST_NOTIFICATIONS";
+    private static final String PERM_BLUETOOTH_CONNECT = "android.permission.BLUETOOTH_CONNECT";
+    private static final String PERM_SHIZUKU_API_V23 = "moe.shizuku.manager.permission.API_V23";
+
+    private static final String[] PHONE_GROUP_PERMISSIONS = {
+            Manifest.permission.CALL_PHONE,
+            Manifest.permission.READ_PHONE_STATE,
+            PERM_READ_PHONE_NUMBERS,
+            PERM_ANSWER_PHONE_CALLS,
+    };
+
+    private static final String[] CRITICAL_CALL_PERMISSIONS = {
+            Manifest.permission.RECORD_AUDIO,
+            Manifest.permission.CALL_PHONE,
+            Manifest.permission.READ_PHONE_STATE,
+            PERM_READ_PHONE_NUMBERS,
+            PERM_POST_NOTIFICATIONS,
+    };
+
+    @SuppressWarnings("deprecation")
+    private static final String[] PREFERRED_ORDER_EXTRAS = {
+            Manifest.permission.PROCESS_OUTGOING_CALLS,
+            PERM_BLUETOOTH_CONNECT,
+            Manifest.permission.READ_CONTACTS,
+            Manifest.permission.WRITE_CONTACTS,
+            Manifest.permission.GET_ACCOUNTS,
+            Manifest.permission.CAMERA,
+    };
+
+    @SuppressWarnings("deprecation")
+    private static final String[] FALLBACK_RUNTIME_PERMISSIONS = {
+            Manifest.permission.RECORD_AUDIO,
+            Manifest.permission.CALL_PHONE,
+            Manifest.permission.READ_PHONE_STATE,
+            PERM_READ_PHONE_NUMBERS,
+            PERM_POST_NOTIFICATIONS,
+            Manifest.permission.PROCESS_OUTGOING_CALLS,
+            PERM_BLUETOOTH_CONNECT,
+            Manifest.permission.READ_CONTACTS,
+            Manifest.permission.WRITE_CONTACTS,
+            Manifest.permission.GET_ACCOUNTS,
+            Manifest.permission.CAMERA,
+    };
 
     private static final int MIN_MICROG_MAJOR = 8;
     private static final int MIN_MICROG_MINOR = 0;
@@ -549,12 +601,412 @@ public final class CallReliabilityManager {
 
     // endregion
 
+    // region Runtime permission audit & Shizuku Grant All.
+
+    public static final class PermissionAudit {
+        public final List<String> declaredRuntime;
+        public final List<String> missingRuntime;
+        public final List<String> missingCallCore;
+        public final List<String> missingCriticalCall;
+        public final int phoneGroupTotal;
+        public final int phoneGroupGranted;
+        public final List<String> missingPhoneGroup;
+        public final List<String> restrictedAppOps;
+        final List<String> restrictedAppOpNames;
+        public final String recordAudioAppOp;
+
+        PermissionAudit(
+                List<String> declaredRuntime,
+                List<String> missingRuntime,
+                List<String> missingCallCore,
+                List<String> missingCriticalCall,
+                int phoneGroupTotal,
+                int phoneGroupGranted,
+                List<String> missingPhoneGroup,
+                List<String> restrictedAppOps,
+                List<String> restrictedAppOpNames,
+                String recordAudioAppOp) {
+            this.declaredRuntime = declaredRuntime;
+            this.missingRuntime = missingRuntime;
+            this.missingCallCore = missingCallCore;
+            this.missingCriticalCall = missingCriticalCall;
+            this.phoneGroupTotal = phoneGroupTotal;
+            this.phoneGroupGranted = phoneGroupGranted;
+            this.missingPhoneGroup = missingPhoneGroup;
+            this.restrictedAppOps = restrictedAppOps;
+            this.restrictedAppOpNames = restrictedAppOpNames;
+            this.recordAudioAppOp = recordAudioAppOp;
+        }
+    }
+
+    public static String shortPermName(String perm) {
+        if (perm == null) return "";
+        String prefix = "android.permission.";
+        return perm.startsWith(prefix) ? perm.substring(prefix.length()) : perm;
+    }
+
+    private static List<String> shortPermNames(List<String> perms) {
+        List<String> out = new ArrayList<>(perms.size());
+        for (String p : perms) {
+            out.add(shortPermName(p));
+        }
+        return out;
+    }
+
+    private static boolean isSupportedOnCurrentSdk(String perm) {
+        if (perm == null || perm.isEmpty()) return false;
+        if (PERM_SHIZUKU_API_V23.equals(perm)) return false;
+        if (PERM_POST_NOTIFICATIONS.equals(perm) && Build.VERSION.SDK_INT < 33) return false;
+        if (PERM_BLUETOOTH_CONNECT.equals(perm) && Build.VERSION.SDK_INT < 31) return false;
+        if ((PERM_READ_PHONE_NUMBERS.equals(perm) || PERM_ANSWER_PHONE_CALLS.equals(perm))
+                && Build.VERSION.SDK_INT < 26) {
+            return false;
+        }
+        if (Build.VERSION.SDK_INT >= 33
+                && (Manifest.permission.READ_EXTERNAL_STORAGE.equals(perm)
+                || Manifest.permission.WRITE_EXTERNAL_STORAGE.equals(perm))) {
+            return false;
+        }
+        return true;
+    }
+
+    @SuppressWarnings("deprecation")
+    private static boolean isDangerousPermission(PackageManager pm, String perm) {
+        try {
+            PermissionInfo info = pm.getPermissionInfo(perm, 0);
+            if (info == null) return false;
+            int base = Build.VERSION.SDK_INT >= 28
+                    ? info.getProtection()
+                    : (info.protectionLevel & PermissionInfo.PROTECTION_MASK_BASE);
+            return base == PermissionInfo.PROTECTION_DANGEROUS;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static boolean isPermissionGranted(Context ctx, String perm) {
+        if (Build.VERSION.SDK_INT < 23) return true;
+        try {
+            return ctx.checkSelfPermission(perm) == PackageManager.PERMISSION_GRANTED;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    public static List<String> getDeclaredRuntimePermissions(Context context, boolean includeOptional) {
+        List<String> result = new ArrayList<>();
+        if (context == null) return result;
+        Context ctx = appOrSelf(context);
+        String selfPkg = ctx.getPackageName();
+        PackageManager pm = ctx.getPackageManager();
+        LinkedHashSet<String> rawDangerous = new LinkedHashSet<>();
+        boolean loadedFromManifest = false;
+
+        try {
+            PackageInfo pi = Build.VERSION.SDK_INT >= 33
+                    ? pm.getPackageInfo(selfPkg, PackageManager.PackageInfoFlags.of(PackageManager.GET_PERMISSIONS))
+                    : pm.getPackageInfo(selfPkg, PackageManager.GET_PERMISSIONS);
+            if (pi != null && pi.requestedPermissions != null) {
+                loadedFromManifest = true;
+                for (String perm : pi.requestedPermissions) {
+                    if (!isSupportedOnCurrentSdk(perm)) continue;
+                    if (!includeOptional && Manifest.permission.CAMERA.equals(perm)) continue;
+                    if (isDangerousPermission(pm, perm)) {
+                        rawDangerous.add(perm);
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "Failed reading declared runtime permissions: " + t.getMessage());
+        }
+
+        if (!loadedFromManifest) {
+            for (String perm : FALLBACK_RUNTIME_PERMISSIONS) {
+                if (!isSupportedOnCurrentSdk(perm)) continue;
+                if (!includeOptional && Manifest.permission.CAMERA.equals(perm)) continue;
+                rawDangerous.add(perm);
+            }
+        }
+
+        LinkedHashSet<String> ordered = new LinkedHashSet<>();
+        for (String perm : CRITICAL_CALL_PERMISSIONS) {
+            if (rawDangerous.contains(perm)) ordered.add(perm);
+        }
+        for (String perm : PREFERRED_ORDER_EXTRAS) {
+            if (rawDangerous.contains(perm)) ordered.add(perm);
+        }
+        for (String perm : rawDangerous) {
+            ordered.add(perm);
+        }
+        result.addAll(ordered);
+        return result;
+    }
+
+    @SuppressWarnings("deprecation")
+    public static List<String> getDeclaredPhoneGroupPermissions(Context context) {
+        List<String> result = new ArrayList<>();
+        if (context == null) return result;
+        Context ctx = appOrSelf(context);
+        String selfPkg = ctx.getPackageName();
+        PackageManager pm = ctx.getPackageManager();
+        Set<String> requested = null;
+        try {
+            PackageInfo pi = Build.VERSION.SDK_INT >= 33
+                    ? pm.getPackageInfo(selfPkg, PackageManager.PackageInfoFlags.of(PackageManager.GET_PERMISSIONS))
+                    : pm.getPackageInfo(selfPkg, PackageManager.GET_PERMISSIONS);
+            if (pi != null && pi.requestedPermissions != null) {
+                requested = new LinkedHashSet<>(Arrays.asList(pi.requestedPermissions));
+            }
+        } catch (Throwable ignored) {
+        }
+
+        if (requested != null) {
+            for (String perm : PHONE_GROUP_PERMISSIONS) {
+                if (isSupportedOnCurrentSdk(perm) && requested.contains(perm)) {
+                    result.add(perm);
+                }
+            }
+        } else {
+            result.add(Manifest.permission.CALL_PHONE);
+            result.add(Manifest.permission.READ_PHONE_STATE);
+            if (Build.VERSION.SDK_INT >= 26) {
+                result.add(PERM_READ_PHONE_NUMBERS);
+            }
+        }
+        return result;
+    }
+
+    public static List<String> getMissingPhoneGroupPermissions(Context context) {
+        List<String> missing = new ArrayList<>();
+        if (context == null || Build.VERSION.SDK_INT < 23) return missing;
+        Context ctx = appOrSelf(context);
+        for (String perm : getDeclaredPhoneGroupPermissions(ctx)) {
+            if (!isPermissionGranted(ctx, perm)) {
+                missing.add(perm);
+            }
+        }
+        return missing;
+    }
+
+    @SuppressWarnings("deprecation")
+    private static int checkAppOpMode(Context ctx, AppOpsManager aom, String op) {
+        if (aom == null || op == null || op.isEmpty() || Build.VERSION.SDK_INT < 23) {
+            return -1;
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                return aom.unsafeCheckOpRawNoThrow(op, Process.myUid(), ctx.getPackageName());
+            }
+            return aom.checkOpNoThrow(op, Process.myUid(), ctx.getPackageName());
+        } catch (Throwable ignored) {
+            return -1;
+        }
+    }
+
+    private static String appOpModeLabel(int mode) {
+        if (mode == AppOpsManager.MODE_ALLOWED) return "allowed";
+        if (mode == AppOpsManager.MODE_IGNORED) return "ignored";
+        if (mode == AppOpsManager.MODE_ERRORED) return "errored";
+        if (mode == AppOpsManager.MODE_DEFAULT) return "default";
+        if (Build.VERSION.SDK_INT >= 29 && mode == AppOpsManager.MODE_FOREGROUND) return "foreground";
+        if (mode < 0) return "unknown";
+        return "mode=" + mode;
+    }
+
+    public static PermissionAudit auditPermissions(Context context) {
+        if (context == null) {
+            return new PermissionAudit(
+                    new ArrayList<>(), new ArrayList<>(), new ArrayList<>(), new ArrayList<>(),
+                    0, 0, new ArrayList<>(), new ArrayList<>(), new ArrayList<>(), "unknown");
+        }
+        Context ctx = appOrSelf(context);
+        List<String> declaredAll = getDeclaredRuntimePermissions(ctx, true);
+        List<String> callCore = getDeclaredRuntimePermissions(ctx, false);
+        Set<String> callCoreSet = new LinkedHashSet<>(callCore);
+        Set<String> criticalSet = new LinkedHashSet<>(Arrays.asList(CRITICAL_CALL_PERMISSIONS));
+
+        List<String> missingAll = new ArrayList<>();
+        List<String> missingCore = new ArrayList<>();
+        List<String> missingCritical = new ArrayList<>();
+        for (String perm : declaredAll) {
+            if (!isPermissionGranted(ctx, perm)) {
+                missingAll.add(perm);
+                if (callCoreSet.contains(perm)) missingCore.add(perm);
+                if (criticalSet.contains(perm)) missingCritical.add(perm);
+            }
+        }
+
+        List<String> phonePerms = getDeclaredPhoneGroupPermissions(ctx);
+        List<String> missingPhone = new ArrayList<>();
+        int phoneGranted = 0;
+        for (String perm : phonePerms) {
+            if (isPermissionGranted(ctx, perm)) {
+                phoneGranted++;
+            } else {
+                missingPhone.add(perm);
+            }
+        }
+
+        List<String> restrictedOps = new ArrayList<>();
+        List<String> restrictedOpNames = new ArrayList<>();
+        String recAudioOpLabel = "unknown";
+        if (Build.VERSION.SDK_INT >= 23) {
+            AppOpsManager aom = null;
+            try {
+                aom = (AppOpsManager) ctx.getSystemService(Context.APP_OPS_SERVICE);
+            } catch (Throwable ignored) {
+            }
+            if (aom != null) {
+                String recOp = AppOpsManager.permissionToOp(Manifest.permission.RECORD_AUDIO);
+                recAudioOpLabel = appOpModeLabel(checkAppOpMode(ctx, aom, recOp));
+                for (String perm : callCore) {
+                    if (!isPermissionGranted(ctx, perm)) continue;
+                    String op = AppOpsManager.permissionToOp(perm);
+                    if (op == null || op.isEmpty()) continue;
+                    int mode = checkAppOpMode(ctx, aom, op);
+                    // MODE_FOREGROUND is normal for "Allow only while using the app" (e.g. RECORD_AUDIO).
+                    if (mode == AppOpsManager.MODE_IGNORED || mode == AppOpsManager.MODE_ERRORED) {
+                        restrictedOps.add(shortPermName(perm) + " (" + appOpModeLabel(mode) + ")");
+                        restrictedOpNames.add(op);
+                    }
+                }
+            }
+        }
+
+        return new PermissionAudit(
+                declaredAll,
+                missingAll,
+                missingCore,
+                missingCritical,
+                phonePerms.size(),
+                phoneGranted,
+                missingPhone,
+                restrictedOps,
+                restrictedOpNames,
+                recAudioOpLabel);
+    }
+
+    /**
+     * Grants all declared runtime permissions to Patched Voice via Shizuku (UID 2000 pm grant),
+     * reapplies non-restricted call AppOps, best-effort clears any ignored/errored AppOps,
+     * and verifies each permission before and after via checkSelfPermission + AppOpsManager.
+     */
+    public static OpResult grantAllPermissionsViaShizuku(Context context, boolean includeOptional) {
+        if (context == null) return new OpResult(false, "Context unavailable");
+        Context ctx = appOrSelf(context);
+        if (!ShizukuBridge.isRunning(ctx)) {
+            return new OpResult(false, "Shizuku is not running. Start Shizuku first.");
+        }
+        if (!ShizukuBridge.isAuthorized(ctx)) {
+            return new OpResult(false, "Shizuku is not authorized. Grant permission first.");
+        }
+
+        String selfPkg = sanitizePackage(ctx.getPackageName());
+        boolean xiaomi = PatchSettings.isXiaomiDevice();
+        PermissionAudit before = auditPermissions(ctx);
+        List<String> targets = getDeclaredRuntimePermissions(ctx, includeOptional);
+
+        Set<String> beforeMissingSet = new LinkedHashSet<>(before.missingRuntime);
+        StringBuilder sb = new StringBuilder();
+        for (String perm : targets) {
+            String safePerm = sanitizePermission(perm);
+            if (safePerm.isEmpty()) continue;
+            sb.append("out=$(pm grant --user 0 ").append(shellQuote(selfPkg)).append(' ')
+                    .append(shellQuote(safePerm)).append(" 2>&1) || ")
+                    .append("out=$(pm grant ").append(shellQuote(selfPkg)).append(' ')
+                    .append(shellQuote(safePerm)).append(" 2>&1) || ")
+                    .append("echo ").append(shellQuote("ERR:" + safePerm + ":")).append("\"$out\"; ");
+        }
+
+        sb.append("cmd appops set ").append(selfPkg).append(" USE_FULL_SCREEN_INTENT allow 2>/dev/null; ");
+        sb.append("cmd appops set ").append(selfPkg).append(" WAKE_LOCK allow 2>/dev/null; ");
+        sb.append("cmd appops set ").append(selfPkg).append(" START_FOREGROUND allow 2>/dev/null; ");
+        sb.append("cmd appops set ").append(selfPkg).append(" AUTO_REVOKE_PERMISSIONS_IF_UNUSED ignore 2>/dev/null; ");
+        if (xiaomi) {
+            sb.append("cmd appops set ").append(selfPkg).append(" 10008 allow 2>/dev/null; ");
+            sb.append("cmd appops set ").append(selfPkg).append(" 10021 allow 2>/dev/null; ");
+        }
+        for (String op : before.restrictedAppOpNames) {
+            String safeOp = sanitizeOpName(op);
+            if (!safeOp.isEmpty()) {
+                sb.append("cmd appops set ").append(shellQuote(selfPkg)).append(' ')
+                        .append(shellQuote(safeOp)).append(" allow 2>/dev/null; ");
+            }
+        }
+        sb.append("true");
+
+        ShizukuBridge.ExecResult res = ShizukuBridge.exec(ctx, new String[]{"sh", "-c", sb.toString()}, CMD_TIMEOUT_MS);
+        String rawOut = res.output == null ? "" : res.output.trim();
+
+        PermissionAudit after = auditPermissions(ctx);
+        List<String> newlyGranted = new ArrayList<>();
+        List<String> stillMissing = new ArrayList<>();
+        for (String perm : targets) {
+            boolean grantedAfter = isPermissionGranted(ctx, perm);
+            if (!grantedAfter) {
+                stillMissing.add(perm);
+            } else if (beforeMissingSet.contains(perm)) {
+                newlyGranted.add(perm);
+            }
+        }
+
+        Log.w(TAG, "GrantAll audit: beforeMissing=" + joinStrings(shortPermNames(before.missingRuntime), ",")
+                + " newlyGranted=" + joinStrings(shortPermNames(newlyGranted), ",")
+                + " stillMissing=" + joinStrings(shortPermNames(stillMissing), ",")
+                + " recAudioOp=" + after.recordAudioAppOp
+                + " restrictedAppOps=" + joinStrings(after.restrictedAppOps, ",")
+                + (rawOut.isEmpty() ? "" : " errors=" + rawOut));
+
+        if (stillMissing.isEmpty() && after.restrictedAppOps.isEmpty()) {
+            String msg;
+            if (newlyGranted.isEmpty()) {
+                msg = "All " + targets.size() + " permissions already granted and verified"
+                        + " (mic AppOp: " + after.recordAudioAppOp + ")";
+            } else {
+                msg = "Granted " + newlyGranted.size() + " permission(s): "
+                        + joinStrings(shortPermNames(newlyGranted), ", ")
+                        + " (all " + targets.size() + " verified)";
+            }
+            record(ctx, msg);
+            return new OpResult(true, msg);
+        }
+
+        if (!stillMissing.isEmpty()) {
+            StringBuilder err = new StringBuilder();
+            if (!newlyGranted.isEmpty()) {
+                err.append("Granted ").append(newlyGranted.size()).append(", still missing: ");
+            } else {
+                err.append("Still missing permissions: ");
+            }
+            err.append(joinStrings(shortPermNames(stillMissing), ", "));
+            boolean secEx = rawOut.contains("SecurityException") || rawOut.contains("GRANT_RUNTIME_PERMISSIONS");
+            if (xiaomi) {
+                err.append(". On Xiaomi/HyperOS, enable Developer options \u2192 USB debugging (Security settings) for Shizuku pm grant, or tap 'Request via Android'.");
+            } else if (secEx) {
+                err.append(". Shell pm grant was blocked by the OS; tap 'Request via Android'.");
+            }
+            String finalMsg = err.toString();
+            record(ctx, finalMsg);
+            return new OpResult(false, finalMsg);
+        }
+
+        String opMsg = "Permissions granted, but OS AppOps still restricts: "
+                + joinStrings(after.restrictedAppOps, ", ")
+                + ". Check App Info \u2192 Permissions / Other permissions.";
+        record(ctx, opMsg);
+        return new OpResult(false, opMsg);
+    }
+
+    // endregion
+
     // region One-tap setup, full revert & legacy v1.0.11 cleanup.
 
     /**
      * Applies full Android/Samsung/HyperOS call-readiness exemptions to both Patched Voice and
-     * Morphe MicroG 8, reverts leftover v1.0.15/16 Stock Voice mutes/listener, pokes MicroG 8's
-     * exported TriggerReceiver once, and optionally starts the Native-Only Shizuku Watchdog.
+     * Morphe MicroG 8, grants Patched Voice's core call runtime permissions, reverts leftover
+     * v1.0.15/16 Stock Voice mutes/listener, pokes MicroG 8's exported TriggerReceiver once,
+     * and optionally starts the Native-Only Shizuku Watchdog.
      */
     public static OpResult applyReliabilitySetupViaShizuku(Context context, boolean enableWatchdog) {
         if (context == null) return new OpResult(false, "Context unavailable");
@@ -575,6 +1027,13 @@ public final class CallReliabilityManager {
 
         StringBuilder sb = new StringBuilder();
         appendCoreExemptions(sb, selfPkg, xiaomi);
+        for (String perm : getDeclaredRuntimePermissions(ctx, false)) {
+            String safePerm = sanitizePermission(perm);
+            if (safePerm.isEmpty()) continue;
+            sb.append("(pm grant --user 0 ").append(selfPkg).append(' ').append(safePerm)
+                    .append(" || pm grant ").append(selfPkg).append(' ').append(safePerm)
+                    .append(") >/dev/null 2>&1; ");
+        }
         if (gmsInstalled) {
             appendCoreExemptions(sb, gmsPkg, xiaomi);
         }
@@ -1107,6 +1566,10 @@ public final class CallReliabilityManager {
                 if (!canUseFullScreenIntent(ctx)) {
                     drifted.add("voice_fsi");
                 }
+                PermissionAudit permAudit = auditPermissions(ctx);
+                if (!permAudit.missingCriticalCall.isEmpty()) {
+                    drifted.add("call_perms");
+                }
                 if (versionChanged) {
                     drifted.add("app_updated");
                 }
@@ -1161,6 +1624,23 @@ public final class CallReliabilityManager {
             char c = pkg.charAt(i);
             if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
                     || (c >= '0' && c <= '9') || c == '.' || c == '_') {
+                sb.append(c);
+            }
+        }
+        return sb.toString();
+    }
+
+    static String sanitizePermission(String perm) {
+        return sanitizePackage(perm);
+    }
+
+    static String sanitizeOpName(String op) {
+        if (op == null) return "";
+        StringBuilder sb = new StringBuilder(op.length());
+        for (int i = 0; i < op.length(); i++) {
+            char c = op.charAt(i);
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9') || c == '_' || c == ':') {
                 sb.append(c);
             }
         }

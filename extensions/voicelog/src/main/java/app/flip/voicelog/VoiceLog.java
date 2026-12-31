@@ -55,9 +55,13 @@ public class VoiceLog extends ContentProvider {
     private static final String[] LOGCAT_CMD = new String[]{"logcat", "-v", "threadtime", "-T", "2000"};
 
     private static final String[] ALWAYS_INCLUDE_TOKENS = {
-            "Morphe",
-            "MorpheReliability",
             "MorpheVoiceLog",
+            "MorpheReliability",
+            "MorpheWatchdog",
+            "MorpheEmergency",
+            "MorphePatchSettings",
+            "MorpheCallRecord",
+            "MorpheMicroG",
             "MorpheCallStyleGuard",
             "GmsGcm",
             "McsService",
@@ -81,8 +85,14 @@ public class VoiceLog extends ContentProvider {
     };
 
     private static final String[] PROTECTED_TOKENS = {
-            "Morphe",
+            "MorpheVoiceLog",
             "MorpheReliability",
+            "MorpheWatchdog",
+            "MorpheEmergency",
+            "MorphePatchSettings",
+            "MorpheCallRecord",
+            "MorpheMicroG",
+            "MorpheCallStyleGuard",
             "AndroidRuntime",
             "FATAL EXCEPTION",
             "CallStyle",
@@ -172,6 +182,22 @@ public class VoiceLog extends ContentProvider {
             "PowerRankHelperHolder",
             "MiuiFreeform",
             "MiuiMultiWindow",
+            "hyos_spawner",
+            "RecentsTaskLoader",
+            "Launcher.IconCacheV2",
+            "TaskWidget",
+            "HyperLauncher-HyperTheme",
+            "MiSightJni",
+            "MiEvent",
+            "SceneContextCollector",
+            "iui.powerkeeper",
+            "FocusPlugin",
+            "AlarmScheduler-",
+            "WearNotifPipeline",
+            "WearNotifDismiss",
+            "Notification4Watch7_NB",
+            "MiuiBubbleSettings",
+            "AlertCoordinator",
             // GMS / network / third-party spam
             "SpoofUtils: package name of",
             "PhenotypeService:",
@@ -378,7 +404,9 @@ public class VoiceLog extends ContentProvider {
 
     private static boolean isOwnOrMicroGLine(String line, String myUidStr, String myAppIdTag) {
         return line.contains("googlevoice")
-                || line.contains("morphe")
+                || line.contains("app.morphe.android.gms")
+                || line.contains("MorpheWatchdog")
+                || line.contains("MorpheReliability")
                 || line.contains(myUidStr)
                 || (myAppIdTag != null && line.contains(myAppIdTag));
     }
@@ -471,7 +499,11 @@ public class VoiceLog extends ContentProvider {
         return line.contains("AndroidRuntime")
                 || line.contains("FATAL")
                 || line.contains("Exception")
-                || line.contains("Morphe")
+                || line.contains("MorpheWatchdog")
+                || line.contains("MorpheReliability")
+                || line.contains("MorpheVoiceLog")
+                || line.contains("MorpheEmergency")
+                || line.contains("MorpheCallStyleGuard")
                 || line.contains("CallStyle")
                 || line.contains("Force stopping");
     }

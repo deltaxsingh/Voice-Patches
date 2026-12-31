@@ -699,7 +699,7 @@ public class PatchSettingsActivity extends Activity {
 
         swRelWatchdog = addSwitchRow(card,
                 "Native Force-Stop Watchdog (Shizuku)",
-                "Zero-polling UID-2000 watcher on am_proc_died. Auto-revives Patched Voice only if force-stopped/swiped away (stopped=true), and revives Morphe MicroG 8 if its :persistent push process dies.",
+                "Zero-polling UID-2000 watcher on Force Stop, am_kill, and am_proc_died. Auto-revives Patched Voice if force-stopped/swiped away (stopped=true), and revives Morphe MicroG 8 if its :persistent push process dies.",
                 (btn, checked) -> {
                     if (suppressListeners) return;
                     if (checked && (!ShizukuBridge.isRunning(this) || !ShizukuBridge.isAuthorized(this))) {
@@ -843,7 +843,7 @@ public class PatchSettingsActivity extends Activity {
 
         swDebugLog = addSwitchRow(card,
                 "Debug log capture",
-                "Live-captures logs to Downloads/morphe-voice-logcat-<time>.txt. With Shizuku authorized (auto-upgrades after cold start), captures unified Voice, MorpheReliability, Morphe MicroG 8 GCM (McsService / GmsGcmTrigger), HyperOS Greeze/Autostart, and full crash stack traces.",
+                "Live-captures logs to Downloads/morphe-voice-logcat-<time>.txt. With Shizuku authorized (auto-upgrades after cold start), captures unified Voice, MorpheReliability, MorpheWatchdog, Morphe MicroG 8 GCM (McsService / GmsGcmTrigger), HyperOS Greeze/Autostart, and full crash stack traces.",
                 (btn, checked) -> {
                     if (suppressListeners) return;
                     setDebugLogEnabled(checked);
@@ -1163,7 +1163,7 @@ public class PatchSettingsActivity extends Activity {
             } else {
                 final int wdProbeId = watchdogProbeGen.incrementAndGet();
                 Thread wdThread = new Thread(() -> {
-                    final String pid = CallReliabilityManager.getWatchdogPidViaShizuku(app);
+                    final String pid = CallReliabilityManager.ensureWatchdogRunningAndGetPidViaShizuku(app);
                     mainHandler.post(() -> {
                         if (wdProbeId != watchdogProbeGen.get() || isActivityGone()) {
                             return;

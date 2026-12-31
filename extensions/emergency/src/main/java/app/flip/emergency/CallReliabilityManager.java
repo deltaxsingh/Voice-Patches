@@ -101,11 +101,16 @@ public final class CallReliabilityManager {
     private static final String BROADCAST_CTRL_PREFIX = "broadcastctrl:";
     private static final String LEGACY_RELAY_LISTENER_CLASS = "app.flip.emergency.StockVoiceRelayService";
 
+    private static final String WATCHDOG_SCRIPT_VERSION = "2";
+    private static final String WATCHDOG_VERSION_MARKER = "MORPHE_NWD_VER=" + WATCHDOG_SCRIPT_VERSION;
     private static final long CMD_TIMEOUT_MS = 10_000L;
     private static final long DRIFT_CHECK_COOLDOWN_MS = 5L * 60L * 1000L;
+    private static final long WATCHDOG_ENSURE_COOLDOWN_MS = 60_000L;
 
     private static final Object INIT_LOCK = new Object();
+    private static final Object WATCHDOG_LOCK = new Object();
     private static final AtomicLong LAST_DRIFT_CHECK_MS = new AtomicLong(0L);
+    private static final AtomicLong LAST_WATCHDOG_ENSURE_MS = new AtomicLong(0L);
     private static final AtomicBoolean DRIFT_CHECK_IN_FLIGHT = new AtomicBoolean(false);
 
     private static volatile Context appContext;
@@ -166,6 +171,9 @@ public final class CallReliabilityManager {
         init(context);
         Context app = appContext;
         if (app == null) return;
+        if (PatchSettings.isNativeWatchdogEnabled(app)) {
+            ensureWatchdogIfEnabledAsync(app, false);
+        }
         if (!PatchSettings.isReliabilitySetupApplied(app)
                 || !PatchSettings.isReliabilityAutoReapplyEnabled(app)) {
             return;
@@ -1325,8 +1333,12 @@ public final class CallReliabilityManager {
         sb.append("fi\n");
     }
 
-    /** Returns the active UID-2000 native watchdog PID string if running, or null otherwise. */
-    public static String getWatchdogPidViaShizuku(Context context) {
+    private static String escapeRegexLiteral(String s) {
+        if (s == null || s.isEmpty()) return "";
+        return s.replace(".", "\\.");
+    }
+
+    private static String queryWatchdogPidViaShizuku(Context context, boolean requireCurrentVersion) {
         if (context == null) return null;
         Context ctx = appOrSelf(context);
         if (!ShizukuBridge.isRunning(ctx) || !ShizukuBridge.isAuthorized(ctx)) {
@@ -1334,11 +1346,16 @@ public final class CallReliabilityManager {
         }
         String selfPkg = sanitizePackage(ctx.getPackageName());
         String pidFile = watchdogPidPath(selfPkg);
+        String scriptFile = watchdogScriptPath(selfPkg);
+        String verCheck = requireCurrentVersion
+                ? ("&& grep -q '" + WATCHDOG_VERSION_MARKER + "' '" + scriptFile + "' 2>/dev/null ")
+                : "";
         String cmd = "if [ -f '" + pidFile + "' ]; then "
                 + "p=$(cat '" + pidFile + "' 2>/dev/null); "
                 + "if [ -n \"$p\" ] && kill -0 \"$p\" 2>/dev/null "
-                + "&& grep -q 'morphe_native_watchdog_" + selfPkg + "' \"/proc/$p/cmdline\" 2>/dev/null; then "
-                + "echo \"$p\"; fi; fi";
+                + "&& grep -q 'morphe_native_watchdog_" + selfPkg + "' \"/proc/$p/cmdline\" 2>/dev/null "
+                + verCheck
+                + "; then echo \"$p\"; fi; fi";
         ShizukuBridge.ExecResult res = ShizukuBridge.exec(ctx, new String[]{"sh", "-c", cmd}, 3_000L);
         if (res.exitCode == 0 && res.output != null) {
             String trimmed = res.output.trim();
@@ -1356,6 +1373,39 @@ public final class CallReliabilityManager {
         return null;
     }
 
+    /** Returns the active UID-2000 native watchdog PID string if running (any version), or null otherwise. */
+    public static String getWatchdogPidViaShizuku(Context context) {
+        return queryWatchdogPidViaShizuku(context, false);
+    }
+
+    /** Returns the active UID-2000 native watchdog PID string only if it matches the current script version. */
+    public static String getCurrentWatchdogPidViaShizuku(Context context) {
+        return queryWatchdogPidViaShizuku(context, true);
+    }
+
+    /** Ensures the current version of the Native Watchdog is running when enabled, returning its PID or null. */
+    public static String ensureWatchdogRunningAndGetPidViaShizuku(Context context) {
+        if (context == null) return null;
+        Context ctx = appOrSelf(context);
+        if (!PatchSettings.isNativeWatchdogEnabled(ctx)
+                || !ShizukuBridge.isRunning(ctx)
+                || !ShizukuBridge.isAuthorized(ctx)) {
+            return null;
+        }
+        synchronized (WATCHDOG_LOCK) {
+            if (!PatchSettings.isNativeWatchdogEnabled(ctx)
+                    || !ShizukuBridge.isRunning(ctx)
+                    || !ShizukuBridge.isAuthorized(ctx)) {
+                return null;
+            }
+            String pid = getCurrentWatchdogPidViaShizuku(ctx);
+            if (pid != null) return pid;
+            OpResult res = startWatchdogViaShizuku(ctx);
+            if (!res.success) return null;
+            return getCurrentWatchdogPidViaShizuku(ctx);
+        }
+    }
+
     public static OpResult startWatchdogViaShizuku(Context context) {
         if (context == null) return new OpResult(false, "Context unavailable");
         Context ctx = appOrSelf(context);
@@ -1366,118 +1416,158 @@ public final class CallReliabilityManager {
             return new OpResult(false, "Shizuku is not authorized. Grant permission first.");
         }
 
-        String selfPkg = sanitizePackage(ctx.getPackageName());
-        String gmsPkg = sanitizePackage(PatchSettings.getGmsPackage(ctx));
-        String scriptPath = watchdogScriptPath(selfPkg);
-        String pidPath = watchdogPidPath(selfPkg);
-        String legacyScriptPath = legacyWatchdogScriptPath(selfPkg);
-        String legacyPidPath = legacyWatchdogPidPath(selfPkg);
-        int isXiaomiFlag = PatchSettings.isXiaomiDevice() ? 1 : 0;
+        synchronized (WATCHDOG_LOCK) {
+            String selfPkg = sanitizePackage(ctx.getPackageName());
+            String gmsPkg = sanitizePackage(PatchSettings.getGmsPackage(ctx));
+            String matchRegex = gmsPkg.isEmpty()
+                    ? escapeRegexLiteral(selfPkg)
+                    : (escapeRegexLiteral(selfPkg) + "|" + escapeRegexLiteral(gmsPkg));
+            String scriptPath = watchdogScriptPath(selfPkg);
+            String pidPath = watchdogPidPath(selfPkg);
+            String legacyScriptPath = legacyWatchdogScriptPath(selfPkg);
+            String legacyPidPath = legacyWatchdogPidPath(selfPkg);
+            int isXiaomiFlag = PatchSettings.isXiaomiDevice() ? 1 : 0;
 
-        StringBuilder sb = new StringBuilder();
-        sb.append("SCRIPT='").append(scriptPath).append("'\n");
-        sb.append("PIDFILE='").append(pidPath).append("'\n");
-        sb.append("OLD_SCRIPT='").append(legacyScriptPath).append("'\n");
-        sb.append("OLD_PIDFILE='").append(legacyPidPath).append("'\n");
-        appendKillPidFile(sb, "\"$OLD_PIDFILE\"");
-        sb.append("rm -f \"$OLD_SCRIPT\"\n");
-        appendKillPidFile(sb, "\"$PIDFILE\"");
-        sb.append("sleep 0.2\n");
-        sb.append("cat > \"$SCRIPT\" <<'MORPHE_NWD_EOF'\n");
-        sb.append("#!/system/bin/sh\n");
-        sb.append("SELF_PKG='").append(selfPkg).append("'\n");
-        sb.append("GMS_PKG='").append(gmsPkg).append("'\n");
-        sb.append("IS_XIAOMI='").append(isXiaomiFlag).append("'\n");
-        sb.append("PIDFILE='").append(pidPath).append("'\n");
-        sb.append("LAST_SELF=0\n");
-        sb.append("LAST_GMS=0\n\n");
-        sb.append("trap 'trap \"\" TERM INT HUP; if [ \"$(cat \"$PIDFILE\" 2>/dev/null)\" = \"$$\" ]; then rm -f \"$PIDFILE\"; fi; kill 0 2>/dev/null; exit 0' TERM INT HUP\n");
-        sb.append("echo \"$$\" > \"$PIDFILE\"\n\n");
-        sb.append("unstop_pkg() {\n");
-        sb.append("  cmd package unstop --user 0 \"$1\" >/dev/null 2>&1 || cmd package unstop \"$1\" >/dev/null 2>&1\n");
-        sb.append("  if [ \"$IS_XIAOMI\" = \"1\" ]; then\n");
-        sb.append("    cmd appops set \"$1\" 10008 allow >/dev/null 2>&1\n");
-        sb.append("  fi\n");
-        sb.append("}\n\n");
-        sb.append("is_stopped() {\n");
-        sb.append("  (dumpsys -t 3 package \"$1\" 2>/dev/null || dumpsys package \"$1\" 2>/dev/null) | grep -q 'User 0:.*stopped=true'\n");
-        sb.append("}\n\n");
-        sb.append("while true; do\n");
-        sb.append("  logcat -b events -T 1 -s am_proc_died:I 2>/dev/null | while IFS= read -r line; do\n");
-        sb.append("    case \"$line\" in\n");
-        sb.append("      *am_proc_died*\"$SELF_PKG\"*)\n");
-        sb.append("        now=$(date +%s 2>/dev/null)\n");
-        sb.append("        [ -z \"$now\" ] && now=0\n");
-        sb.append("        if [ $((now - LAST_SELF)) -ge 10 ]; then\n");
-        sb.append("          LAST_SELF=$now\n");
-        sb.append("          (\n");
-        sb.append("            sleep 1\n");
-        sb.append("            if is_stopped \"$SELF_PKG\"; then\n");
-        sb.append("              unstop_pkg \"$SELF_PKG\"\n");
-        sb.append("              content call --uri \"content://${SELF_PKG}.shizuku\" --method ping >/dev/null 2>&1\n");
-        sb.append("            fi\n");
-        sb.append("          ) &\n");
-        sb.append("        fi\n");
-        sb.append("        ;;\n");
-        sb.append("      *am_proc_died*\"$GMS_PKG\"*)\n");
-        sb.append("        now=$(date +%s 2>/dev/null)\n");
-        sb.append("        [ -z \"$now\" ] && now=0\n");
-        sb.append("        if [ $((now - LAST_GMS)) -ge 15 ]; then\n");
-        sb.append("          LAST_GMS=$now\n");
-        sb.append("          (\n");
-        sb.append("            sleep 1\n");
-        sb.append("            if pm path \"$GMS_PKG\" >/dev/null 2>&1; then\n");
-        sb.append("              if is_stopped \"$GMS_PKG\" || [ -z \"$(pidof \"${GMS_PKG}:persistent\" 2>/dev/null)\" ]; then\n");
-        sb.append("                unstop_pkg \"$GMS_PKG\"\n");
-        sb.append("                cmd deviceidle tempwhitelist -d 30000 \"$GMS_PKG\" >/dev/null 2>&1\n");
-        sb.append("                am broadcast -a org.microg.gms.gcm.FORCE_TRY_RECONNECT -n \"${GMS_PKG}/org.microg.gms.gcm.TriggerReceiver\" >/dev/null 2>&1\n");
-        sb.append("              fi\n");
-        sb.append("            fi\n");
-        sb.append("          ) &\n");
-        sb.append("        fi\n");
-        sb.append("        ;;\n");
-        sb.append("    esac\n");
-        sb.append("  done\n");
-        sb.append("  sleep 5\n");
-        sb.append("done\n");
-        sb.append("MORPHE_NWD_EOF\n");
-        sb.append("chmod 700 \"$SCRIPT\" 2>/dev/null\n");
-        sb.append("if command -v setsid >/dev/null 2>&1; then\n");
-        sb.append("  setsid sh \"$SCRIPT\" </dev/null >/dev/null 2>&1 &\n");
-        sb.append("else\n");
-        sb.append("  nohup sh \"$SCRIPT\" </dev/null >/dev/null 2>&1 &\n");
-        sb.append("fi\n");
-        sb.append("sleep 0.3\n");
-        sb.append("if [ -f \"$PIDFILE\" ]; then\n");
-        sb.append("  p=$(cat \"$PIDFILE\" 2>/dev/null)\n");
-        sb.append("  if [ -n \"$p\" ] && kill -0 \"$p\" 2>/dev/null; then\n");
-        sb.append("    echo \"PID=$p\"\n");
-        sb.append("  else\n");
-        sb.append("    echo \"FAILED\"\n");
-        sb.append("  fi\n");
-        sb.append("else\n");
-        sb.append("  echo \"FAILED\"\n");
-        sb.append("fi\n");
+            StringBuilder sb = new StringBuilder();
+            sb.append("SCRIPT='").append(scriptPath).append("'\n");
+            sb.append("PIDFILE='").append(pidPath).append("'\n");
+            sb.append("OLD_SCRIPT='").append(legacyScriptPath).append("'\n");
+            sb.append("OLD_PIDFILE='").append(legacyPidPath).append("'\n");
+            appendKillPidFile(sb, "\"$OLD_PIDFILE\"");
+            sb.append("rm -f \"$OLD_SCRIPT\"\n");
+            appendKillPidFile(sb, "\"$PIDFILE\"");
+            sb.append("sleep 0.2\n");
+            sb.append("cat > \"$SCRIPT\" <<'MORPHE_NWD_EOF'\n");
+            sb.append("#!/system/bin/sh\n");
+            sb.append("# ").append(WATCHDOG_VERSION_MARKER).append('\n');
+            sb.append("SELF_PKG='").append(selfPkg).append("'\n");
+            sb.append("GMS_PKG='").append(gmsPkg).append("'\n");
+            sb.append("MATCH_REGEX='").append(matchRegex).append("'\n");
+            sb.append("IS_XIAOMI='").append(isXiaomiFlag).append("'\n");
+            sb.append("PIDFILE='").append(pidPath).append("'\n");
+            sb.append("LAST_SELF=0\n");
+            sb.append("LAST_GMS=0\n\n");
+            sb.append("wlog() { log -p w -t MorpheWatchdog \"$1\" >/dev/null 2>&1; }\n\n");
+            sb.append("trap 'trap \"\" TERM INT HUP; wlog \"Watchdog v").append(WATCHDOG_SCRIPT_VERSION)
+                    .append(" stopping (pid $$)\"; if [ \"$(cat \"$PIDFILE\" 2>/dev/null)\" = \"$$\" ]; then rm -f \"$PIDFILE\"; fi; kill 0 2>/dev/null; exit 0' TERM INT HUP\n");
+            sb.append("echo \"$$\" > \"$PIDFILE\"\n\n");
+            sb.append("unstop_pkg() {\n");
+            sb.append("  uout=$(cmd package unstop --user 0 \"$1\" 2>&1 || cmd package unstop \"$1\" 2>&1)\n");
+            sb.append("  if [ \"$IS_XIAOMI\" = \"1\" ]; then\n");
+            sb.append("    cmd appops set \"$1\" 10008 allow >/dev/null 2>&1\n");
+            sb.append("    cmd appops set \"$1\" 10021 allow >/dev/null 2>&1\n");
+            sb.append("  fi\n");
+            sb.append("  echo \"$uout\"\n");
+            sb.append("}\n\n");
+            sb.append("is_stopped() {\n");
+            sb.append("  (dumpsys -t 3 package \"$1\" 2>/dev/null || dumpsys package \"$1\" 2>/dev/null) | grep -q 'User 0:.*stopped=true'\n");
+            sb.append("}\n\n");
+            sb.append("USE_REGEX=0\n");
+            sb.append("if logcat -d -t 1 -e '.' >/dev/null 2>&1; then\n");
+            sb.append("  USE_REGEX=1\n");
+            sb.append("fi\n");
+            sb.append("wlog \"Watchdog v").append(WATCHDOG_SCRIPT_VERSION)
+                    .append(" started (pid $$, self=$SELF_PKG, gms=$GMS_PKG, regex=$USE_REGEX)\"\n\n");
+            sb.append("if is_stopped \"$SELF_PKG\"; then\n");
+            sb.append("  uout=$(unstop_pkg \"$SELF_PKG\" | tr '\\n' ' ')\n");
+            sb.append("  pout=$( (content call --user 0 --uri \"content://${SELF_PKG}.shizuku\" --method ping 2>&1 || content call --uri \"content://${SELF_PKG}.shizuku\" --method ping 2>&1) | tr '\\n' ' ')\n");
+            sb.append("  wlog \"Startup heal $SELF_PKG: unstop=[$uout] ping=[$pout]\"\n");
+            sb.append("fi\n\n");
+            sb.append("run_logcat() {\n");
+            sb.append("  if [ \"$USE_REGEX\" = \"1\" ]; then\n");
+            sb.append("    logcat -b system -b events -T 1 -e \"$MATCH_REGEX\" -s am_proc_died:I am_kill:I ActivityManager:I 2>/dev/null\n");
+            sb.append("  else\n");
+            sb.append("    logcat -b system -b events -T 1 -s am_proc_died:I am_kill:I ActivityManager:I 2>/dev/null\n");
+            sb.append("  fi\n");
+            sb.append("}\n\n");
+            sb.append("while true; do\n");
+            sb.append("  run_logcat | while IFS= read -r line; do\n");
+            sb.append("    case \"$line\" in\n");
+            sb.append("      *\"Force stopping $SELF_PKG\"*|*am_kill*\"$SELF_PKG\"*|*am_proc_died*\"$SELF_PKG\"*)\n");
+            sb.append("        now=$(date +%s 2>/dev/null)\n");
+            sb.append("        [ -z \"$now\" ] && now=0\n");
+            sb.append("        if [ $((now - LAST_SELF)) -ge 3 ]; then\n");
+            sb.append("          LAST_SELF=$now\n");
+            sb.append("          (\n");
+            sb.append("            sleep 1\n");
+            sb.append("            if is_stopped \"$SELF_PKG\"; then\n");
+            sb.append("              uout=$(unstop_pkg \"$SELF_PKG\" | tr '\\n' ' ')\n");
+            sb.append("              cmd deviceidle tempwhitelist -d 15000 \"$SELF_PKG\" >/dev/null 2>&1\n");
+            sb.append("              pout=$( (content call --user 0 --uri \"content://${SELF_PKG}.shizuku\" --method ping 2>&1 || content call --uri \"content://${SELF_PKG}.shizuku\" --method ping 2>&1) | tr '\\n' ' ')\n");
+            sb.append("              if is_stopped \"$SELF_PKG\"; then still=\"true\"; else still=\"false\"; fi\n");
+            sb.append("              wlog \"Revived force-stopped $SELF_PKG: unstop=[$uout] ping=[$pout] still_stopped=$still\"\n");
+            sb.append("            fi\n");
+            sb.append("          ) &\n");
+            sb.append("        fi\n");
+            sb.append("        ;;\n");
+            if (!gmsPkg.isEmpty()) {
+                sb.append("      *\"Force stopping $GMS_PKG\"*|*am_kill*\"$GMS_PKG\"*|*am_proc_died*\"$GMS_PKG\"*)\n");
+                sb.append("        [ -n \"$GMS_PKG\" ] || continue\n");
+                sb.append("        now=$(date +%s 2>/dev/null)\n");
+                sb.append("        [ -z \"$now\" ] && now=0\n");
+                sb.append("        if [ $((now - LAST_GMS)) -ge 10 ]; then\n");
+                sb.append("          LAST_GMS=$now\n");
+                sb.append("          (\n");
+                sb.append("            sleep 1\n");
+                sb.append("            if pm path \"$GMS_PKG\" >/dev/null 2>&1; then\n");
+                sb.append("              gms_stopped=0\n");
+                sb.append("              is_stopped \"$GMS_PKG\" && gms_stopped=1\n");
+                sb.append("              gms_dead=0\n");
+                sb.append("              [ -z \"$(pidof \"${GMS_PKG}:persistent\" 2>/dev/null)\" ] && gms_dead=1\n");
+                sb.append("              if [ \"$gms_stopped\" = \"1\" ] || [ \"$gms_dead\" = \"1\" ]; then\n");
+                sb.append("                uout=$(unstop_pkg \"$GMS_PKG\" | tr '\\n' ' ')\n");
+                sb.append("                cmd deviceidle tempwhitelist -d 30000 \"$GMS_PKG\" >/dev/null 2>&1\n");
+                sb.append("                bout=$(am broadcast -f 0x00000020 -a org.microg.gms.gcm.FORCE_TRY_RECONNECT -n \"${GMS_PKG}/org.microg.gms.gcm.TriggerReceiver\" 2>&1 | tr '\\n' ' ')\n");
+                sb.append("                wlog \"Revived $GMS_PKG (stopped=$gms_stopped persistent_dead=$gms_dead): unstop=[$uout] bcast=[$bout]\"\n");
+                sb.append("              fi\n");
+                sb.append("            fi\n");
+                sb.append("          ) &\n");
+                sb.append("        fi\n");
+                sb.append("        ;;\n");
+            }
+            sb.append("    esac\n");
+            sb.append("  done\n");
+            sb.append("  sleep 5\n");
+            sb.append("done\n");
+            sb.append("MORPHE_NWD_EOF\n");
+            sb.append("chmod 700 \"$SCRIPT\" 2>/dev/null\n");
+            sb.append("if command -v setsid >/dev/null 2>&1; then\n");
+            sb.append("  setsid sh \"$SCRIPT\" </dev/null >/dev/null 2>&1 &\n");
+            sb.append("else\n");
+            sb.append("  nohup sh \"$SCRIPT\" </dev/null >/dev/null 2>&1 &\n");
+            sb.append("fi\n");
+            sb.append("sleep 0.3\n");
+            sb.append("if [ -f \"$PIDFILE\" ]; then\n");
+            sb.append("  p=$(cat \"$PIDFILE\" 2>/dev/null)\n");
+            sb.append("  if [ -n \"$p\" ] && kill -0 \"$p\" 2>/dev/null; then\n");
+            sb.append("    echo \"PID=$p\"\n");
+            sb.append("  else\n");
+            sb.append("    echo \"FAILED\"\n");
+            sb.append("  fi\n");
+            sb.append("else\n");
+            sb.append("  echo \"FAILED\"\n");
+            sb.append("fi\n");
 
-        ShizukuBridge.ExecResult res = ShizukuBridge.exec(ctx, new String[]{"sh", "-c", sb.toString()}, CMD_TIMEOUT_MS);
-        String out = res.output == null ? "" : res.output;
-        int idx = out.indexOf("PID=");
-        if (res.exitCode == 0 && idx >= 0) {
-            String rawPid = out.substring(idx + 4).trim();
-            int end = 0;
-            while (end < rawPid.length() && Character.isDigit(rawPid.charAt(end))) {
-                end++;
+            ShizukuBridge.ExecResult res = ShizukuBridge.exec(ctx, new String[]{"sh", "-c", sb.toString()}, CMD_TIMEOUT_MS);
+            String out = res.output == null ? "" : res.output;
+            int idx = out.indexOf("PID=");
+            if (res.exitCode == 0 && idx >= 0) {
+                String rawPid = out.substring(idx + 4).trim();
+                int end = 0;
+                while (end < rawPid.length() && Character.isDigit(rawPid.charAt(end))) {
+                    end++;
+                }
+                String pid = rawPid.substring(0, end);
+                if (!pid.isEmpty()) {
+                    String msg = "Native Watchdog v" + WATCHDOG_SCRIPT_VERSION + " active (PID " + pid + ")";
+                    record(ctx, msg);
+                    return new OpResult(true, msg);
+                }
             }
-            String pid = rawPid.substring(0, end);
-            if (!pid.isEmpty()) {
-                String msg = "Native Watchdog active (PID " + pid + ")";
-                record(ctx, msg);
-                return new OpResult(true, msg);
-            }
+            String err = "Watchdog start failed (exit " + res.exitCode + ")" + (out.isEmpty() ? "" : ": " + out);
+            record(ctx, err);
+            return new OpResult(false, err);
         }
-        String err = "Watchdog start failed (exit " + res.exitCode + ")" + (out.isEmpty() ? "" : ": " + out);
-        record(ctx, err);
-        return new OpResult(false, err);
     }
 
     public static OpResult stopWatchdogViaShizuku(Context context) {
@@ -1489,37 +1579,46 @@ public final class CallReliabilityManager {
         if (!ShizukuBridge.isAuthorized(ctx)) {
             return new OpResult(false, "Shizuku is not authorized.");
         }
-        String selfPkg = sanitizePackage(ctx.getPackageName());
-        StringBuilder sb = new StringBuilder();
-        sb.append("PIDFILE='").append(watchdogPidPath(selfPkg)).append("'\n");
-        sb.append("SCRIPT='").append(watchdogScriptPath(selfPkg)).append("'\n");
-        sb.append("OLD_PIDFILE='").append(legacyWatchdogPidPath(selfPkg)).append("'\n");
-        sb.append("OLD_SCRIPT='").append(legacyWatchdogScriptPath(selfPkg)).append("'\n");
-        appendKillPidFile(sb, "\"$OLD_PIDFILE\"");
-        appendKillPidFile(sb, "\"$PIDFILE\"");
-        sb.append("rm -f \"$PIDFILE\" \"$SCRIPT\" \"$OLD_PIDFILE\" \"$OLD_SCRIPT\"\n");
-        sb.append("true\n");
-        ShizukuBridge.ExecResult res = ShizukuBridge.exec(ctx, new String[]{"sh", "-c", sb.toString()}, CMD_TIMEOUT_MS);
-        if (res.exitCode == 0) {
-            String msg = "Native Watchdog stopped";
-            record(ctx, msg);
-            return new OpResult(true, msg);
+        synchronized (WATCHDOG_LOCK) {
+            String selfPkg = sanitizePackage(ctx.getPackageName());
+            StringBuilder sb = new StringBuilder();
+            sb.append("PIDFILE='").append(watchdogPidPath(selfPkg)).append("'\n");
+            sb.append("SCRIPT='").append(watchdogScriptPath(selfPkg)).append("'\n");
+            sb.append("OLD_PIDFILE='").append(legacyWatchdogPidPath(selfPkg)).append("'\n");
+            sb.append("OLD_SCRIPT='").append(legacyWatchdogScriptPath(selfPkg)).append("'\n");
+            appendKillPidFile(sb, "\"$OLD_PIDFILE\"");
+            appendKillPidFile(sb, "\"$PIDFILE\"");
+            sb.append("rm -f \"$PIDFILE\" \"$SCRIPT\" \"$OLD_PIDFILE\" \"$OLD_SCRIPT\"\n");
+            sb.append("true\n");
+            ShizukuBridge.ExecResult res = ShizukuBridge.exec(ctx, new String[]{"sh", "-c", sb.toString()}, CMD_TIMEOUT_MS);
+            if (res.exitCode == 0) {
+                String msg = "Native Watchdog stopped";
+                record(ctx, msg);
+                return new OpResult(true, msg);
+            }
+            return new OpResult(false, "Stop exited " + res.exitCode + (res.output.isEmpty() ? "" : ": " + res.output));
         }
-        return new OpResult(false, "Stop exited " + res.exitCode + (res.output.isEmpty() ? "" : ": " + res.output));
     }
 
     public static void ensureWatchdogIfEnabledAsync(Context context) {
+        ensureWatchdogIfEnabledAsync(context, true);
+    }
+
+    private static void ensureWatchdogIfEnabledAsync(Context context, boolean force) {
         if (context == null) return;
         final Context ctx = appOrSelf(context);
         if (!PatchSettings.isNativeWatchdogEnabled(ctx)) return;
-        Thread t = new Thread(() -> {
-            if (!ShizukuBridge.isRunning(ctx) || !ShizukuBridge.isAuthorized(ctx)) {
+        if (!force) {
+            long now = SystemClock.elapsedRealtime();
+            long last = LAST_WATCHDOG_ENSURE_MS.get();
+            if (last > 0L && (now - last) < WATCHDOG_ENSURE_COOLDOWN_MS) {
                 return;
             }
-            if (getWatchdogPidViaShizuku(ctx) == null) {
-                startWatchdogViaShizuku(ctx);
+            if (!LAST_WATCHDOG_ENSURE_MS.compareAndSet(last, now)) {
+                return;
             }
-        }, "MorpheWatchdogEnsure");
+        }
+        Thread t = new Thread(() -> ensureWatchdogRunningAndGetPidViaShizuku(ctx), "MorpheWatchdogEnsure");
         t.setDaemon(true);
         t.start();
     }
@@ -1590,6 +1689,9 @@ public final class CallReliabilityManager {
                     } else {
                         Log.w(TAG, "Auto-reapply failed (" + reason + ": " + summary + "): " + res.message);
                     }
+                }
+                if (versionChanged && PatchSettings.isNativeWatchdogEnabled(ctx)) {
+                    ensureWatchdogIfEnabledAsync(ctx);
                 }
             } catch (Throwable tr) {
                 Log.w(TAG, "Drift check failed: " + tr.getMessage());

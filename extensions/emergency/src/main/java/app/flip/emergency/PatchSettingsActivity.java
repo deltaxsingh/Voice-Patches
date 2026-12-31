@@ -4,6 +4,8 @@ import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.role.RoleManager;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
@@ -699,7 +701,7 @@ public class PatchSettingsActivity extends Activity {
 
         swRelWatchdog = addSwitchRow(card,
                 "Native Force-Stop Watchdog (Shizuku)",
-                "Zero-polling UID-2000 watcher on Force Stop, am_kill, and am_proc_died. Auto-revives Patched Voice if force-stopped/swiped away (stopped=true), and revives Morphe MicroG 8 if its :persistent push process dies.",
+                "Zero-polling UID-2000 watcher on Force Stop, am_kill, and am_proc_died. Auto-revives Patched Voice (with WatchdogWakeReceiver fallback) if force-stopped/swiped away, revives Morphe MicroG 8 if its :persistent push process dies, and keeps a persistent rolling log.",
                 (btn, checked) -> {
                     if (suppressListeners) return;
                     if (checked && (!ShizukuBridge.isRunning(this) || !ShizukuBridge.isAuthorized(this))) {
@@ -755,6 +757,14 @@ public class PatchSettingsActivity extends Activity {
         twoBtnRow.addView(btnVoiceInfo);
         twoBtnRow.addView(btnMicroGInfo);
         card.addView(twoBtnRow);
+
+        Button btnWatchdogLog = createActionButton("View Watchdog Log & Package State", false);
+        LinearLayout.LayoutParams wlLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        wlLp.topMargin = dp(8);
+        btnWatchdogLog.setLayoutParams(wlLp);
+        btnWatchdogLog.setOnClickListener(v -> showWatchdogDiagnosticsDialog());
+        card.addView(btnWatchdogLog);
 
         btnRelRevert = createActionButton("Revert all reliability exemptions", false);
         LinearLayout.LayoutParams revLp = new LinearLayout.LayoutParams(
@@ -1541,6 +1551,48 @@ public class PatchSettingsActivity extends Activity {
                 })
                 .setNegativeButton("Cancel", null)
                 .show();
+    }
+
+    private void showWatchdogDiagnosticsDialog() {
+        if (!ShizukuBridge.isRunning(this) || !ShizukuBridge.isAuthorized(this)) {
+            checkShizukuPrompt("Watchdog diagnostics");
+            return;
+        }
+        Toast.makeText(this, "Reading Watchdog log & package state...", Toast.LENGTH_SHORT).show();
+        final Context app = getApplicationContext();
+        Thread t = new Thread(() -> {
+            final String text = CallReliabilityManager.readWatchdogDiagnosticsViaShizuku(app);
+            mainHandler.post(() -> {
+                if (isActivityGone()) return;
+                ScrollView scroll = new ScrollView(this);
+                TextView tv = new TextView(this);
+                tv.setText(text);
+                tv.setTypeface(Typeface.MONOSPACE);
+                tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+                tv.setTextColor(colorTextPrimary);
+                tv.setTextIsSelectable(true);
+                tv.setPadding(dp(16), dp(12), dp(16), dp(12));
+                scroll.addView(tv);
+                new AlertDialog.Builder(this)
+                        .setTitle("Watchdog Log & Package State")
+                        .setView(scroll)
+                        .setPositiveButton("Copy", (d, w) -> {
+                            try {
+                                ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                                if (cm != null) {
+                                    cm.setPrimaryClip(ClipData.newPlainText("Morphe Watchdog Diagnostics", text));
+                                    Toast.makeText(this, "Copied watchdog diagnostics", Toast.LENGTH_SHORT).show();
+                                }
+                            } catch (Throwable tr) {
+                                Toast.makeText(this, "Copy failed: " + tr.getMessage(), Toast.LENGTH_SHORT).show();
+                            }
+                        })
+                        .setNegativeButton("Close", null)
+                        .show();
+            });
+        }, "MorpheWatchdogDiag");
+        t.setDaemon(true);
+        t.start();
     }
 
     private void openUrl(String url) {

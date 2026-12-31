@@ -101,7 +101,7 @@ public final class CallReliabilityManager {
     private static final String BROADCAST_CTRL_PREFIX = "broadcastctrl:";
     private static final String LEGACY_RELAY_LISTENER_CLASS = "app.flip.emergency.StockVoiceRelayService";
 
-    private static final String WATCHDOG_SCRIPT_VERSION = "2";
+    private static final String WATCHDOG_SCRIPT_VERSION = "3";
     private static final String WATCHDOG_VERSION_MARKER = "MORPHE_NWD_VER=" + WATCHDOG_SCRIPT_VERSION;
     private static final long CMD_TIMEOUT_MS = 10_000L;
     private static final long DRIFT_CHECK_COOLDOWN_MS = 5L * 60L * 1000L;
@@ -1313,6 +1313,14 @@ public final class CallReliabilityManager {
         return "/data/local/tmp/morphe_native_watchdog_" + selfPkg + ".pid";
     }
 
+    private static String watchdogLogPath(String selfPkg) {
+        return "/data/local/tmp/morphe_native_watchdog_" + selfPkg + ".log";
+    }
+
+    private static String watchdogErrPath(String selfPkg) {
+        return "/data/local/tmp/morphe_native_watchdog_" + selfPkg + ".err";
+    }
+
     private static String legacyWatchdogScriptPath(String selfPkg) {
         return "/data/local/tmp/morphe_watchdog_" + selfPkg + ".sh";
     }
@@ -1424,6 +1432,8 @@ public final class CallReliabilityManager {
                     : (escapeRegexLiteral(selfPkg) + "|" + escapeRegexLiteral(gmsPkg));
             String scriptPath = watchdogScriptPath(selfPkg);
             String pidPath = watchdogPidPath(selfPkg);
+            String logPath = watchdogLogPath(selfPkg);
+            String errPath = watchdogErrPath(selfPkg);
             String legacyScriptPath = legacyWatchdogScriptPath(selfPkg);
             String legacyPidPath = legacyWatchdogPidPath(selfPkg);
             int isXiaomiFlag = PatchSettings.isXiaomiDevice() ? 1 : 0;
@@ -1431,6 +1441,8 @@ public final class CallReliabilityManager {
             StringBuilder sb = new StringBuilder();
             sb.append("SCRIPT='").append(scriptPath).append("'\n");
             sb.append("PIDFILE='").append(pidPath).append("'\n");
+            sb.append("LOGFILE='").append(logPath).append("'\n");
+            sb.append("ERRFILE='").append(errPath).append("'\n");
             sb.append("OLD_SCRIPT='").append(legacyScriptPath).append("'\n");
             sb.append("OLD_PIDFILE='").append(legacyPidPath).append("'\n");
             appendKillPidFile(sb, "\"$OLD_PIDFILE\"");
@@ -1445,59 +1457,158 @@ public final class CallReliabilityManager {
             sb.append("MATCH_REGEX='").append(matchRegex).append("'\n");
             sb.append("IS_XIAOMI='").append(isXiaomiFlag).append("'\n");
             sb.append("PIDFILE='").append(pidPath).append("'\n");
+            sb.append("LOGFILE='").append(logPath).append("'\n");
+            sb.append("ERRFILE='").append(errPath).append("'\n");
             sb.append("LAST_SELF=0\n");
             sb.append("LAST_GMS=0\n\n");
-            sb.append("wlog() { log -p w -t MorpheWatchdog \"$1\" >/dev/null 2>&1; }\n\n");
-            sb.append("trap 'trap \"\" TERM INT HUP; wlog \"Watchdog v").append(WATCHDOG_SCRIPT_VERSION)
-                    .append(" stopping (pid $$)\"; if [ \"$(cat \"$PIDFILE\" 2>/dev/null)\" = \"$$\" ]; then rm -f \"$PIDFILE\"; fi; kill 0 2>/dev/null; exit 0' TERM INT HUP\n");
             sb.append("echo \"$$\" > \"$PIDFILE\"\n\n");
+            sb.append("trim_log() {\n");
+            sb.append("  if [ -f \"$LOGFILE\" ]; then\n");
+            sb.append("    tail -n 120 \"$LOGFILE\" > \"${LOGFILE}.tmp\" 2>/dev/null && mv \"${LOGFILE}.tmp\" \"$LOGFILE\" 2>/dev/null\n");
+            sb.append("  fi\n");
+            sb.append("}\n\n");
+            sb.append("wlog() {\n");
+            sb.append("  ts=$(date '+%m-%d %H:%M:%S' 2>/dev/null)\n");
+            sb.append("  printf '%s [pid %s] %s\\n' \"$ts\" \"$$\" \"$1\" >> \"$LOGFILE\" 2>/dev/null\n");
+            sb.append("  log -p w -t MorpheWatchdog \"$1\" >/dev/null 2>&1\n");
+            sb.append("}\n\n");
+            sb.append("trap 'trap \"\" TERM INT HUP; wlog \"Watchdog v").append(WATCHDOG_SCRIPT_VERSION)
+                    .append(" stopping (pid $$)\"; if [ \"$(cat \"$PIDFILE\" 2>/dev/null)\" = \"$$\" ]; then rm -f \"$PIDFILE\"; fi; rm -f \"$ERRFILE\"; kill 0 2>/dev/null; exit 0' TERM INT HUP\n\n");
+            sb.append("pkg_user0_line() {\n");
+            sb.append("  line=$(dumpsys -t 5 package \"$1\" 2>/dev/null | grep 'User 0:' | head -n 1)\n");
+            sb.append("  if [ -z \"$line\" ]; then\n");
+            sb.append("    line=$(dumpsys package \"$1\" 2>/dev/null | grep 'User 0:' | head -n 1)\n");
+            sb.append("  fi\n");
+            sb.append("  printf '%s' \"$line\" | tr '\\n' ' '\n");
+            sb.append("}\n\n");
+            sb.append("has_stopped_true() {\n");
+            sb.append("  case \"$1\" in\n");
+            sb.append("    *stopped=true*) return 0 ;;\n");
+            sb.append("    *) return 1 ;;\n");
+            sb.append("  esac\n");
+            sb.append("}\n\n");
             sb.append("unstop_pkg() {\n");
-            sb.append("  uout=$(cmd package unstop --user 0 \"$1\" 2>&1 || cmd package unstop \"$1\" 2>&1)\n");
+            sb.append("  uout=$(cmd package unstop --user 0 \"$1\" 2>&1)\n");
+            sb.append("  urc=$?\n");
+            sb.append("  if [ \"$urc\" != \"0\" ]; then\n");
+            sb.append("    uout2=$(cmd package unstop \"$1\" 2>&1)\n");
+            sb.append("    uout=\"${uout} | fallback:${uout2}\"\n");
+            sb.append("  fi\n");
             sb.append("  if [ \"$IS_XIAOMI\" = \"1\" ]; then\n");
             sb.append("    cmd appops set \"$1\" 10008 allow >/dev/null 2>&1\n");
             sb.append("    cmd appops set \"$1\" 10021 allow >/dev/null 2>&1\n");
+            sb.append("    cmd appops set \"$1\" RUN_IN_BACKGROUND allow >/dev/null 2>&1\n");
+            sb.append("    cmd appops set \"$1\" RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1\n");
             sb.append("  fi\n");
-            sb.append("  echo \"$uout\"\n");
+            sb.append("  printf '%s' \"$uout\" | tr '\\n' ' '\n");
             sb.append("}\n\n");
-            sb.append("is_stopped() {\n");
-            sb.append("  (dumpsys -t 3 package \"$1\" 2>/dev/null || dumpsys package \"$1\" 2>/dev/null) | grep -q 'User 0:.*stopped=true'\n");
+            sb.append("wake_self_once() {\n");
+            sb.append("  pass_lbl=\"$1\"\n");
+            sb.append("  uout=$(unstop_pkg \"$SELF_PKG\")\n");
+            sb.append("  cmd deviceidle tempwhitelist -d 20000 \"$SELF_PKG\" >/dev/null 2>&1\n");
+            sb.append("  pout=$(content call --user 0 --uri \"content://${SELF_PKG}.shizuku\" --method ping 2>&1 | tr '\\n' ' ')\n");
+            sb.append("  sleep 0.4\n");
+            sb.append("  pid_after=$(pidof \"$SELF_PKG\" 2>/dev/null | tr '\\n' ' ')\n");
+            sb.append("  bout=''\n");
+            sb.append("  if [ -z \"$pid_after\" ]; then\n");
+            sb.append("    bout=$(am broadcast --user 0 -f 0x00000020 -a \"${SELF_PKG}.MORPHE_WAKE\" -n \"${SELF_PKG}/app.flip.emergency.WatchdogWakeReceiver\" 2>&1 | tr '\\n' ' ')\n");
+            sb.append("    sleep 0.4\n");
+            sb.append("    pid_after=$(pidof \"$SELF_PKG\" 2>/dev/null | tr '\\n' ' ')\n");
+            sb.append("  fi\n");
+            sb.append("  st_after=$(pkg_user0_line \"$SELF_PKG\")\n");
+            sb.append("  if has_stopped_true \"$st_after\"; then still='true'; else still='false'; fi\n");
+            sb.append("  wlog \"Heal $pass_lbl $SELF_PKG: unstop=[$uout] ping=[$pout] bcast=[$bout] pid=[$pid_after] still_stopped=$still\"\n");
+            sb.append("  if [ \"$still\" = \"true\" ] || [ -z \"$pid_after\" ]; then\n");
+            sb.append("    st_snip=$(printf '%s' \"$st_after\" | cut -c 1-220)\n");
+            sb.append("    wlog \"Heal $pass_lbl $SELF_PKG state=[$st_snip]\"\n");
+            sb.append("  fi\n");
             sb.append("}\n\n");
+            sb.append("heal_self() {\n");
+            sb.append("  is_fs=\"$1\"\n");
+            sb.append("  ev=\"$2\"\n");
+            sb.append("  wlog \"Matched self (fs=$is_fs): $ev\"\n");
+            sb.append("  sleep 1\n");
+            sb.append("  st_before=$(pkg_user0_line \"$SELF_PKG\")\n");
+            sb.append("  pid_now=$(pidof \"$SELF_PKG\" 2>/dev/null | tr '\\n' ' ')\n");
+            sb.append("  if has_stopped_true \"$st_before\"; then\n");
+            sb.append("    wake_self_once 'pass1(stopped)'\n");
+            sb.append("  elif [ \"$is_fs\" = \"1\" ] && [ -z \"$pid_now\" ]; then\n");
+            sb.append("    st_raw=$(printf '%s' \"$st_before\" | cut -c 1-220)\n");
+            sb.append("    wlog \"Force-stop raw state before heal: [$st_raw]\"\n");
+            sb.append("    wake_self_once 'pass1(force_stop)'\n");
+            sb.append("  else\n");
+            sb.append("    wlog \"Skip self heal (fs=$is_fs, stopped=false, pid=[$pid_now])\"\n");
+            sb.append("    trim_log\n");
+            sb.append("    return 0\n");
+            sb.append("  fi\n");
+            sb.append("  sleep 2\n");
+            sb.append("  st_recheck=$(pkg_user0_line \"$SELF_PKG\")\n");
+            sb.append("  if has_stopped_true \"$st_recheck\"; then\n");
+            sb.append("    wake_self_once 'pass2(re-stopped)'\n");
+            sb.append("  fi\n");
+            sb.append("  trim_log\n");
+            sb.append("}\n\n");
+            if (!gmsPkg.isEmpty()) {
+                sb.append("heal_gms() {\n");
+                sb.append("  is_fs=\"$1\"\n");
+                sb.append("  ev=\"$2\"\n");
+                sb.append("  wlog \"Matched gms (fs=$is_fs): $ev\"\n");
+                sb.append("  sleep 1\n");
+                sb.append("  if pm path \"$GMS_PKG\" >/dev/null 2>&1; then\n");
+                sb.append("    gms_st=$(pkg_user0_line \"$GMS_PKG\")\n");
+                sb.append("    gms_stopped=0\n");
+                sb.append("    has_stopped_true \"$gms_st\" && gms_stopped=1\n");
+                sb.append("    gms_dead=0\n");
+                sb.append("    [ -z \"$(pidof \"${GMS_PKG}:persistent\" 2>/dev/null)\" ] && gms_dead=1\n");
+                sb.append("    if [ \"$gms_stopped\" = \"1\" ] || [ \"$gms_dead\" = \"1\" ] || [ \"$is_fs\" = \"1\" ]; then\n");
+                sb.append("      uout=$(unstop_pkg \"$GMS_PKG\")\n");
+                sb.append("      cmd deviceidle tempwhitelist -d 30000 \"$GMS_PKG\" >/dev/null 2>&1\n");
+                sb.append("      bout=$(am broadcast --user 0 -f 0x00000020 -a org.microg.gms.gcm.FORCE_TRY_RECONNECT -n \"${GMS_PKG}/org.microg.gms.gcm.TriggerReceiver\" 2>&1 | tr '\\n' ' ')\n");
+                sb.append("      sleep 0.4\n");
+                sb.append("      gms_pid=$(pidof \"${GMS_PKG}:persistent\" 2>/dev/null | tr '\\n' ' ')\n");
+                sb.append("      wlog \"Heal $GMS_PKG (fs=$is_fs stopped=$gms_stopped persistent_dead=$gms_dead): unstop=[$uout] bcast=[$bout] persistent_pid=[$gms_pid]\"\n");
+                sb.append("    fi\n");
+                sb.append("  fi\n");
+                sb.append("  trim_log\n");
+                sb.append("}\n\n");
+            }
             sb.append("USE_REGEX=0\n");
-            sb.append("if logcat -d -t 1 -e '.' >/dev/null 2>&1; then\n");
+            sb.append("if logcat -d -b main -b system -b events -v threadtime -t 1 -e \"$MATCH_REGEX\" am_proc_died:V am_kill:V ActivityManager:I *:S >/dev/null 2>&1; then\n");
             sb.append("  USE_REGEX=1\n");
             sb.append("fi\n");
+            sb.append("trim_log\n");
             sb.append("wlog \"Watchdog v").append(WATCHDOG_SCRIPT_VERSION)
-                    .append(" started (pid $$, self=$SELF_PKG, gms=$GMS_PKG, regex=$USE_REGEX)\"\n\n");
-            sb.append("if is_stopped \"$SELF_PKG\"; then\n");
-            sb.append("  uout=$(unstop_pkg \"$SELF_PKG\" | tr '\\n' ' ')\n");
-            sb.append("  pout=$( (content call --user 0 --uri \"content://${SELF_PKG}.shizuku\" --method ping 2>&1 || content call --uri \"content://${SELF_PKG}.shizuku\" --method ping 2>&1) | tr '\\n' ' ')\n");
-            sb.append("  wlog \"Startup heal $SELF_PKG: unstop=[$uout] ping=[$pout]\"\n");
+                    .append(" started (pid $$, self=$SELF_PKG, gms=$GMS_PKG, regex=$USE_REGEX, xiaomi=$IS_XIAOMI)\"\n\n");
+            sb.append("st_init=$(pkg_user0_line \"$SELF_PKG\")\n");
+            sb.append("if has_stopped_true \"$st_init\"; then\n");
+            sb.append("  wake_self_once 'startup'\n");
+            sb.append("  trim_log\n");
             sb.append("fi\n\n");
             sb.append("run_logcat() {\n");
             sb.append("  if [ \"$USE_REGEX\" = \"1\" ]; then\n");
-            sb.append("    logcat -b system -b events -T 1 -e \"$MATCH_REGEX\" -s am_proc_died:I am_kill:I ActivityManager:I 2>/dev/null\n");
+            sb.append("    logcat -b main -b system -b events -v threadtime -T 1 -e \"$MATCH_REGEX\" am_proc_died:V am_kill:V ActivityManager:I *:S 2>\"$ERRFILE\"\n");
             sb.append("  else\n");
-            sb.append("    logcat -b system -b events -T 1 -s am_proc_died:I am_kill:I ActivityManager:I 2>/dev/null\n");
+            sb.append("    logcat -b main -b system -b events -v threadtime -T 1 am_proc_died:V am_kill:V ActivityManager:I *:S 2>\"$ERRFILE\"\n");
             sb.append("  fi\n");
             sb.append("}\n\n");
             sb.append("while true; do\n");
+            sb.append("  lc_start=$(date +%s 2>/dev/null)\n");
+            sb.append("  [ -z \"$lc_start\" ] && lc_start=0\n");
+            sb.append("  : > \"$ERRFILE\" 2>/dev/null\n");
             sb.append("  run_logcat | while IFS= read -r line; do\n");
             sb.append("    case \"$line\" in\n");
+            sb.append("      *\"pkg removed\"*|*\"install pkg\"*)\n");
+            sb.append("        continue\n");
+            sb.append("        ;;\n");
             sb.append("      *\"Force stopping $SELF_PKG\"*|*am_kill*\"$SELF_PKG\"*|*am_proc_died*\"$SELF_PKG\"*)\n");
             sb.append("        now=$(date +%s 2>/dev/null)\n");
             sb.append("        [ -z \"$now\" ] && now=0\n");
             sb.append("        if [ $((now - LAST_SELF)) -ge 3 ]; then\n");
             sb.append("          LAST_SELF=$now\n");
-            sb.append("          (\n");
-            sb.append("            sleep 1\n");
-            sb.append("            if is_stopped \"$SELF_PKG\"; then\n");
-            sb.append("              uout=$(unstop_pkg \"$SELF_PKG\" | tr '\\n' ' ')\n");
-            sb.append("              cmd deviceidle tempwhitelist -d 15000 \"$SELF_PKG\" >/dev/null 2>&1\n");
-            sb.append("              pout=$( (content call --user 0 --uri \"content://${SELF_PKG}.shizuku\" --method ping 2>&1 || content call --uri \"content://${SELF_PKG}.shizuku\" --method ping 2>&1) | tr '\\n' ' ')\n");
-            sb.append("              if is_stopped \"$SELF_PKG\"; then still=\"true\"; else still=\"false\"; fi\n");
-            sb.append("              wlog \"Revived force-stopped $SELF_PKG: unstop=[$uout] ping=[$pout] still_stopped=$still\"\n");
-            sb.append("            fi\n");
-            sb.append("          ) &\n");
+            sb.append("          is_fs=0\n");
+            sb.append("          case \"$line\" in *\"Force stopping $SELF_PKG\"*) is_fs=1 ;; esac\n");
+            sb.append("          ev=$(printf '%s' \"$line\" | cut -c 1-200)\n");
+            sb.append("          heal_self \"$is_fs\" \"$ev\" </dev/null &\n");
             sb.append("        fi\n");
             sb.append("        ;;\n");
             if (!gmsPkg.isEmpty()) {
@@ -1507,26 +1618,24 @@ public final class CallReliabilityManager {
                 sb.append("        [ -z \"$now\" ] && now=0\n");
                 sb.append("        if [ $((now - LAST_GMS)) -ge 10 ]; then\n");
                 sb.append("          LAST_GMS=$now\n");
-                sb.append("          (\n");
-                sb.append("            sleep 1\n");
-                sb.append("            if pm path \"$GMS_PKG\" >/dev/null 2>&1; then\n");
-                sb.append("              gms_stopped=0\n");
-                sb.append("              is_stopped \"$GMS_PKG\" && gms_stopped=1\n");
-                sb.append("              gms_dead=0\n");
-                sb.append("              [ -z \"$(pidof \"${GMS_PKG}:persistent\" 2>/dev/null)\" ] && gms_dead=1\n");
-                sb.append("              if [ \"$gms_stopped\" = \"1\" ] || [ \"$gms_dead\" = \"1\" ]; then\n");
-                sb.append("                uout=$(unstop_pkg \"$GMS_PKG\" | tr '\\n' ' ')\n");
-                sb.append("                cmd deviceidle tempwhitelist -d 30000 \"$GMS_PKG\" >/dev/null 2>&1\n");
-                sb.append("                bout=$(am broadcast -f 0x00000020 -a org.microg.gms.gcm.FORCE_TRY_RECONNECT -n \"${GMS_PKG}/org.microg.gms.gcm.TriggerReceiver\" 2>&1 | tr '\\n' ' ')\n");
-                sb.append("                wlog \"Revived $GMS_PKG (stopped=$gms_stopped persistent_dead=$gms_dead): unstop=[$uout] bcast=[$bout]\"\n");
-                sb.append("              fi\n");
-                sb.append("            fi\n");
-                sb.append("          ) &\n");
+                sb.append("          is_fs=0\n");
+                sb.append("          case \"$line\" in *\"Force stopping $GMS_PKG\"*) is_fs=1 ;; esac\n");
+                sb.append("          ev=$(printf '%s' \"$line\" | cut -c 1-200)\n");
+                sb.append("          heal_gms \"$is_fs\" \"$ev\" </dev/null &\n");
                 sb.append("        fi\n");
                 sb.append("        ;;\n");
             }
             sb.append("    esac\n");
             sb.append("  done\n");
+            sb.append("  lc_end=$(date +%s 2>/dev/null)\n");
+            sb.append("  [ -z \"$lc_end\" ] && lc_end=0\n");
+            sb.append("  lc_dur=$((lc_end - lc_start))\n");
+            sb.append("  lc_err=$(tr '\\n' ' ' < \"$ERRFILE\" 2>/dev/null | cut -c 1-240)\n");
+            sb.append("  wlog \"logcat stream ended after ${lc_dur}s (regex=$USE_REGEX, err=[$lc_err])\"\n");
+            sb.append("  if [ \"$USE_REGEX\" = \"1\" ] && [ \"$lc_dur\" -le 3 ]; then\n");
+            sb.append("    USE_REGEX=0\n");
+            sb.append("    wlog \"Switching logcat stream to non-regex fallback\"\n");
+            sb.append("  fi\n");
             sb.append("  sleep 5\n");
             sb.append("done\n");
             sb.append("MORPHE_NWD_EOF\n");
@@ -1584,11 +1693,12 @@ public final class CallReliabilityManager {
             StringBuilder sb = new StringBuilder();
             sb.append("PIDFILE='").append(watchdogPidPath(selfPkg)).append("'\n");
             sb.append("SCRIPT='").append(watchdogScriptPath(selfPkg)).append("'\n");
+            sb.append("ERRFILE='").append(watchdogErrPath(selfPkg)).append("'\n");
             sb.append("OLD_PIDFILE='").append(legacyWatchdogPidPath(selfPkg)).append("'\n");
             sb.append("OLD_SCRIPT='").append(legacyWatchdogScriptPath(selfPkg)).append("'\n");
             appendKillPidFile(sb, "\"$OLD_PIDFILE\"");
             appendKillPidFile(sb, "\"$PIDFILE\"");
-            sb.append("rm -f \"$PIDFILE\" \"$SCRIPT\" \"$OLD_PIDFILE\" \"$OLD_SCRIPT\"\n");
+            sb.append("rm -f \"$PIDFILE\" \"$SCRIPT\" \"$ERRFILE\" \"$OLD_PIDFILE\" \"$OLD_SCRIPT\"\n");
             sb.append("true\n");
             ShizukuBridge.ExecResult res = ShizukuBridge.exec(ctx, new String[]{"sh", "-c", sb.toString()}, CMD_TIMEOUT_MS);
             if (res.exitCode == 0) {
@@ -1598,6 +1708,66 @@ public final class CallReliabilityManager {
             }
             return new OpResult(false, "Stop exited " + res.exitCode + (res.output.isEmpty() ? "" : ": " + res.output));
         }
+    }
+
+    /**
+     * Reads current Native Watchdog status, package process/stopped state for Patched Voice,
+     * Morphe MicroG 8, and Stock Google Voice, and the tail of the persistent watchdog log.
+     * MUST be called from a background thread.
+     */
+    public static String readWatchdogDiagnosticsViaShizuku(Context context) {
+        if (context == null) return "Context unavailable.";
+        Context ctx = appOrSelf(context);
+        if (!ShizukuBridge.isRunning(ctx)) {
+            return "Shizuku is not running. Start Shizuku to read Watchdog diagnostics.";
+        }
+        if (!ShizukuBridge.isAuthorized(ctx)) {
+            return "Shizuku is not authorized. Grant permission first to read Watchdog diagnostics.";
+        }
+        String selfPkg = sanitizePackage(ctx.getPackageName());
+        String gmsPkg = sanitizePackage(PatchSettings.getGmsPackage(ctx));
+        String stockPkg = sanitizePackage(STOCK_VOICE_PKG);
+        String pidPath = watchdogPidPath(selfPkg);
+        String scriptPath = watchdogScriptPath(selfPkg);
+        String logPath = watchdogLogPath(selfPkg);
+
+        StringBuilder sb = new StringBuilder();
+        sb.append("PIDFILE='").append(pidPath).append("'\n");
+        sb.append("SCRIPT='").append(scriptPath).append("'\n");
+        sb.append("LOGFILE='").append(logPath).append("'\n");
+        sb.append("u0() { l=$(dumpsys -t 5 package \"$1\" 2>/dev/null | grep 'User 0:' | head -n 1); ");
+        sb.append("[ -z \"$l\" ] && l=$(dumpsys package \"$1\" 2>/dev/null | grep 'User 0:' | head -n 1); ");
+        sb.append("echo \"${l:-unavailable}\"; }\n");
+        sb.append("echo '=== Watchdog ==='\n");
+        sb.append("if [ -f \"$PIDFILE\" ]; then p=$(cat \"$PIDFILE\" 2>/dev/null); ");
+        sb.append("if [ -n \"$p\" ] && kill -0 \"$p\" 2>/dev/null; then st='alive'; else st='dead'; fi; ");
+        sb.append("echo \"pid=${p:-none} status=$st\"; else echo 'pid=none status=not_started'; fi\n");
+        sb.append("ver=$(grep '^# MORPHE_NWD_VER=' \"$SCRIPT\" 2>/dev/null | head -n 1); ");
+        sb.append("echo \"script=${ver:-missing}\"\n");
+        sb.append("echo \"=== Patched Voice (").append(selfPkg).append(") ===\"\n");
+        sb.append("echo \"pid=$(pidof '").append(selfPkg).append("' 2>/dev/null || echo none)\"\n");
+        sb.append("echo \"state=$(u0 '").append(selfPkg).append("')\"\n");
+        if (!gmsPkg.isEmpty()) {
+            sb.append("echo \"=== Morphe MicroG 8 (").append(gmsPkg).append(") ===\"\n");
+            sb.append("echo \"pid=$(pidof '").append(gmsPkg).append("' 2>/dev/null || echo none) persistent_pid=$(pidof '").append(gmsPkg).append(":persistent' 2>/dev/null || echo none)\"\n");
+            sb.append("echo \"state=$(u0 '").append(gmsPkg).append("')\"\n");
+        }
+        sb.append("echo \"=== Stock Google Voice (").append(stockPkg).append(") ===\"\n");
+        sb.append("if pm path '").append(stockPkg).append("' >/dev/null 2>&1; then\n");
+        sb.append("  echo \"installed=true pid=$(pidof '").append(stockPkg).append("' 2>/dev/null || echo none)\"\n");
+        sb.append("  echo \"state=$(u0 '").append(stockPkg).append("')\"\n");
+        sb.append("else\n");
+        sb.append("  echo 'installed=false'\n");
+        sb.append("fi\n");
+        sb.append("echo '=== Watchdog Log (last 80 lines) ==='\n");
+        sb.append("if [ -f \"$LOGFILE\" ]; then tail -n 80 \"$LOGFILE\" 2>/dev/null; else echo '(no watchdog log yet)'; fi\n");
+
+        ShizukuBridge.ExecResult res = ShizukuBridge.exec(ctx, new String[]{"sh", "-c", sb.toString()}, 5_000L);
+        String out = res.output == null ? "" : res.output.trim();
+        if (out.isEmpty()) {
+            return "No diagnostics output (exit " + res.exitCode + ").";
+        }
+        return out;
     }
 
     public static void ensureWatchdogIfEnabledAsync(Context context) {

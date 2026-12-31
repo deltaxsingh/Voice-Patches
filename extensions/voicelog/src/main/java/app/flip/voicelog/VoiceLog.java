@@ -9,6 +9,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.net.Uri;
@@ -98,6 +99,7 @@ public class VoiceLog extends ContentProvider {
             "CallStyle",
             "BAL_BLOCK",
             "Force stopping",
+            "GmsGcm",
     };
 
     private static final String[] EXCLUDE_TOKENS = {
@@ -479,6 +481,72 @@ public class VoiceLog extends ContentProvider {
         return sb.toString();
     }
 
+    @SuppressWarnings("deprecation")
+    private static String formatPackageEntry(PackageManager pm, String pkg) {
+        try {
+            PackageInfo pi = Build.VERSION.SDK_INT >= 33
+                    ? pm.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(0))
+                    : pm.getPackageInfo(pkg, 0);
+            if (pi == null) return "not_installed";
+            String ver = (pi.versionName != null && !pi.versionName.isEmpty()) ? ("v" + pi.versionName) : "installed";
+            boolean enabled = pi.applicationInfo != null && pi.applicationInfo.enabled;
+            return ver + "(enabled=" + enabled + ")";
+        } catch (Throwable ignored) {
+            return "not_installed";
+        }
+    }
+
+    private static String buildPackagesHeader(Context context) {
+        PackageManager pm = context.getPackageManager();
+        if (pm == null) return "Packages: unknown\n";
+        return "Packages: StockVoice=" + formatPackageEntry(pm, "com.google.android.apps.googlevoice")
+                + ", MicroG=" + formatPackageEntry(pm, "app.morphe.android.gms") + "\n";
+    }
+
+    private static String sanitizePkg(String pkg) {
+        if (pkg == null) return "";
+        StringBuilder sb = new StringBuilder(pkg.length());
+        for (int i = 0; i < pkg.length(); i++) {
+            char c = pkg.charAt(i);
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9') || c == '.' || c == '_') {
+                sb.append(c);
+            }
+        }
+        return sb.toString();
+    }
+
+    private static String readWatchdogSnapshotViaShizuku(Context context) {
+        String selfPkg = sanitizePkg(context.getPackageName());
+        if (selfPkg.isEmpty()) return "";
+        try {
+            String cmd = "PIDFILE='/data/local/tmp/morphe_native_watchdog_" + selfPkg + ".pid'\n"
+                    + "SCRIPT='/data/local/tmp/morphe_native_watchdog_" + selfPkg + ".sh'\n"
+                    + "LOGFILE='/data/local/tmp/morphe_native_watchdog_" + selfPkg + ".log'\n"
+                    + "u0() { l=$(dumpsys -t 3 package \"$1\" 2>/dev/null | grep 'User 0:' | head -n 1); echo \"${l:-unavailable}\"; }\n"
+                    + "if [ -f \"$PIDFILE\" ]; then p=$(cat \"$PIDFILE\" 2>/dev/null); "
+                    + "if [ -n \"$p\" ] && kill -0 \"$p\" 2>/dev/null; then st='alive'; else st='dead'; fi; "
+                    + "echo \"watchdog_pid=${p:-none} status=$st\"; else echo 'watchdog_pid=none status=not_started'; fi\n"
+                    + "ver=$(grep '^# MORPHE_NWD_VER=' \"$SCRIPT\" 2>/dev/null | head -n 1); echo \"watchdog_script=${ver:-missing}\"\n"
+                    + "echo \"self(" + selfPkg + ") pid=$(pidof '" + selfPkg + "' 2>/dev/null || echo none) state=$(u0 '" + selfPkg + "')\"\n"
+                    + "echo \"microg(app.morphe.android.gms) pid=$(pidof 'app.morphe.android.gms' 2>/dev/null || echo none) persistent_pid=$(pidof 'app.morphe.android.gms:persistent' 2>/dev/null || echo none) state=$(u0 'app.morphe.android.gms')\"\n"
+                    + "if pm path 'com.google.android.apps.googlevoice' >/dev/null 2>&1; then "
+                    + "echo \"stock(com.google.android.apps.googlevoice) installed=true pid=$(pidof 'com.google.android.apps.googlevoice' 2>/dev/null || echo none) state=$(u0 'com.google.android.apps.googlevoice')\"; "
+                    + "else echo 'stock(com.google.android.apps.googlevoice) installed=false'; fi\n"
+                    + "if [ -f \"$LOGFILE\" ]; then tail -n 60 \"$LOGFILE\" 2>/dev/null; else echo '(no watchdog log yet)'; fi\n";
+            Class<?> bridge = Class.forName("app.flip.emergency.ShizukuBridge");
+            java.lang.reflect.Method exec = bridge.getMethod("exec", Context.class, String[].class, long.class);
+            Object res = exec.invoke(null, context, new String[]{"sh", "-c", cmd}, 2000L);
+            if (res == null) return "";
+            Object outObj = res.getClass().getField("output").get(res);
+            String out = outObj instanceof String ? ((String) outObj).trim() : "";
+            if (out.isEmpty()) return "";
+            return "\n--- Watchdog & Package Snapshot ---\n" + out + "\n--- End Snapshot ---\n";
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
     private static boolean isCrashBurstTrigger(String line) {
         return line.contains("FATAL EXCEPTION")
                 || line.contains("E AndroidRuntime:")
@@ -549,10 +617,13 @@ public class VoiceLog extends ContentProvider {
                 activeOut = out;
             }
 
+            String snapshot = shizukuProc != null ? readWatchdogSnapshotViaShizuku(context) : "";
             String header = "Morphe Voice logcat (" + activeCaptureMode + "), pid " + Process.myPid()
                     + ", " + Build.MANUFACTURER + " " + Build.MODEL
                     + ", Android " + Build.VERSION.RELEASE + " (SDK " + Build.VERSION.SDK_INT + ")\n"
-                    + buildPermissionHeader(context);
+                    + buildPermissionHeader(context)
+                    + buildPackagesHeader(context)
+                    + snapshot;
             byte[] headerBytes = header.getBytes(StandardCharsets.UTF_8);
             synchronized (OUT_LOCK) {
                 out.write(headerBytes);
@@ -646,13 +717,33 @@ public class VoiceLog extends ContentProvider {
             File dir = context.getExternalFilesDir(null);
             return dir == null ? null : new FileOutputStream(new File(dir, name));
         }
-        ContentResolver resolver = context.getContentResolver();
-        ContentValues values = new ContentValues();
-        values.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
-        values.put(MediaStore.MediaColumns.MIME_TYPE, "text/plain");
-        values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
-        Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
-        return uri == null ? null : resolver.openOutputStream(uri, "w");
+        try {
+            ContentResolver resolver = context.getContentResolver();
+            ContentValues values = new ContentValues();
+            values.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+            values.put(MediaStore.MediaColumns.MIME_TYPE, "text/plain");
+            values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+            Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+            if (uri != null) {
+                OutputStream stream = resolver.openOutputStream(uri, "w");
+                if (stream != null) {
+                    return stream;
+                }
+            }
+            Log.e(TAG, "MediaStore open returned null, trying app external dir");
+        } catch (Throwable t) {
+            Log.e(TAG, "MediaStore open failed, trying app external dir", t);
+        }
+        File dir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+        if (dir == null) {
+            dir = context.getExternalFilesDir(null);
+        }
+        if (dir == null) return null;
+        if (!dir.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            dir.mkdirs();
+        }
+        return new FileOutputStream(new File(dir, name));
     }
 
     /** Called at the start of FirebaseMessagingService's intent handler: logs every push that arrives. */

@@ -101,7 +101,7 @@ public final class CallReliabilityManager {
     private static final String BROADCAST_CTRL_PREFIX = "broadcastctrl:";
     private static final String LEGACY_RELAY_LISTENER_CLASS = "app.flip.emergency.StockVoiceRelayService";
 
-    private static final String WATCHDOG_SCRIPT_VERSION = "3";
+    private static final String WATCHDOG_SCRIPT_VERSION = "4";
     private static final String WATCHDOG_VERSION_MARKER = "MORPHE_NWD_VER=" + WATCHDOG_SCRIPT_VERSION;
     private static final long CMD_TIMEOUT_MS = 10_000L;
     private static final long DRIFT_CHECK_COOLDOWN_MS = 5L * 60L * 1000L;
@@ -1475,9 +1475,9 @@ public final class CallReliabilityManager {
             sb.append("trap 'trap \"\" TERM INT HUP; wlog \"Watchdog v").append(WATCHDOG_SCRIPT_VERSION)
                     .append(" stopping (pid $$)\"; if [ \"$(cat \"$PIDFILE\" 2>/dev/null)\" = \"$$\" ]; then rm -f \"$PIDFILE\"; fi; rm -f \"$ERRFILE\"; kill 0 2>/dev/null; exit 0' TERM INT HUP\n\n");
             sb.append("pkg_user0_line() {\n");
-            sb.append("  line=$(dumpsys -t 5 package \"$1\" 2>/dev/null | grep 'User 0:' | head -n 1)\n");
+            sb.append("  line=$(dumpsys -t 5 package \"$1\" 2>/dev/null | grep 'User 0:.*stopped=' | head -n 1)\n");
             sb.append("  if [ -z \"$line\" ]; then\n");
-            sb.append("    line=$(dumpsys package \"$1\" 2>/dev/null | grep 'User 0:' | head -n 1)\n");
+            sb.append("    line=$(dumpsys package \"$1\" 2>/dev/null | grep 'User 0:.*stopped=' | head -n 1)\n");
             sb.append("  fi\n");
             sb.append("  printf '%s' \"$line\" | tr '\\n' ' '\n");
             sb.append("}\n\n");
@@ -1506,19 +1506,23 @@ public final class CallReliabilityManager {
             sb.append("  pass_lbl=\"$1\"\n");
             sb.append("  uout=$(unstop_pkg \"$SELF_PKG\")\n");
             sb.append("  cmd deviceidle tempwhitelist -d 20000 \"$SELF_PKG\" >/dev/null 2>&1\n");
-            sb.append("  pout=$(content call --user 0 --uri \"content://${SELF_PKG}.shizuku\" --method ping 2>&1 | tr '\\n' ' ')\n");
-            sb.append("  sleep 0.4\n");
-            sb.append("  pid_after=$(pidof \"$SELF_PKG\" 2>/dev/null | tr '\\n' ' ')\n");
-            sb.append("  bout=''\n");
-            sb.append("  if [ -z \"$pid_after\" ]; then\n");
-            sb.append("    bout=$(am broadcast --user 0 -f 0x00000020 -a \"${SELF_PKG}.MORPHE_WAKE\" -n \"${SELF_PKG}/app.flip.emergency.WatchdogWakeReceiver\" 2>&1 | tr '\\n' ' ')\n");
-            sb.append("    sleep 0.4\n");
-            sb.append("    pid_after=$(pidof \"$SELF_PKG\" 2>/dev/null | tr '\\n' ' ')\n");
-            sb.append("  fi\n");
             sb.append("  st_after=$(pkg_user0_line \"$SELF_PKG\")\n");
             sb.append("  if has_stopped_true \"$st_after\"; then still='true'; else still='false'; fi\n");
+            sb.append("  pout='skipped(unstopped)'\n");
+            sb.append("  bout=''\n");
+            sb.append("  if [ \"$still\" = \"true\" ] || [ -z \"$st_after\" ]; then\n");
+            sb.append("    pout=$(content call --user 0 --uri \"content://${SELF_PKG}.shizuku\" --method ping 2>&1 | tr '\\n' ' ')\n");
+            sb.append("    sleep 0.4\n");
+            sb.append("    if [ -z \"$(pidof \"$SELF_PKG\" 2>/dev/null)\" ]; then\n");
+            sb.append("      bout=$(am broadcast --user 0 -f 0x00000020 -a \"${SELF_PKG}.MORPHE_WAKE\" -n \"${SELF_PKG}/app.flip.emergency.WatchdogWakeReceiver\" 2>&1 | tr '\\n' ' ')\n");
+            sb.append("      sleep 0.4\n");
+            sb.append("    fi\n");
+            sb.append("    st_after=$(pkg_user0_line \"$SELF_PKG\")\n");
+            sb.append("    if has_stopped_true \"$st_after\"; then still='true'; else still='false'; fi\n");
+            sb.append("  fi\n");
+            sb.append("  pid_after=$(pidof \"$SELF_PKG\" 2>/dev/null | tr '\\n' ' ')\n");
             sb.append("  wlog \"Heal $pass_lbl $SELF_PKG: unstop=[$uout] ping=[$pout] bcast=[$bout] pid=[$pid_after] still_stopped=$still\"\n");
-            sb.append("  if [ \"$still\" = \"true\" ] || [ -z \"$pid_after\" ]; then\n");
+            sb.append("  if [ \"$still\" = \"true\" ] || [ -z \"$st_after\" ]; then\n");
             sb.append("    st_snip=$(printf '%s' \"$st_after\" | cut -c 1-220)\n");
             sb.append("    wlog \"Heal $pass_lbl $SELF_PKG state=[$st_snip]\"\n");
             sb.append("  fi\n");
@@ -1532,9 +1536,9 @@ public final class CallReliabilityManager {
             sb.append("  pid_now=$(pidof \"$SELF_PKG\" 2>/dev/null | tr '\\n' ' ')\n");
             sb.append("  if has_stopped_true \"$st_before\"; then\n");
             sb.append("    wake_self_once 'pass1(stopped)'\n");
-            sb.append("  elif [ \"$is_fs\" = \"1\" ] && [ -z \"$pid_now\" ]; then\n");
+            sb.append("  elif [ \"$is_fs\" = \"1\" ]; then\n");
             sb.append("    st_raw=$(printf '%s' \"$st_before\" | cut -c 1-220)\n");
-            sb.append("    wlog \"Force-stop raw state before heal: [$st_raw]\"\n");
+            sb.append("    wlog \"Force-stop raw state before heal (pid=[$pid_now]): [$st_raw]\"\n");
             sb.append("    wake_self_once 'pass1(force_stop)'\n");
             sb.append("  else\n");
             sb.append("    wlog \"Skip self heal (fs=$is_fs, stopped=false, pid=[$pid_now])\"\n");
@@ -1735,8 +1739,8 @@ public final class CallReliabilityManager {
         sb.append("PIDFILE='").append(pidPath).append("'\n");
         sb.append("SCRIPT='").append(scriptPath).append("'\n");
         sb.append("LOGFILE='").append(logPath).append("'\n");
-        sb.append("u0() { l=$(dumpsys -t 5 package \"$1\" 2>/dev/null | grep 'User 0:' | head -n 1); ");
-        sb.append("[ -z \"$l\" ] && l=$(dumpsys package \"$1\" 2>/dev/null | grep 'User 0:' | head -n 1); ");
+        sb.append("u0() { l=$(dumpsys -t 5 package \"$1\" 2>/dev/null | grep 'User 0:.*stopped=' | head -n 1); ");
+        sb.append("[ -z \"$l\" ] && l=$(dumpsys package \"$1\" 2>/dev/null | grep 'User 0:.*stopped=' | head -n 1); ");
         sb.append("echo \"${l:-unavailable}\"; }\n");
         sb.append("echo '=== Watchdog ==='\n");
         sb.append("if [ -f \"$PIDFILE\" ]; then p=$(cat \"$PIDFILE\" 2>/dev/null); ");
@@ -1759,6 +1763,10 @@ public final class CallReliabilityManager {
         sb.append("else\n");
         sb.append("  echo 'installed=false'\n");
         sb.append("fi\n");
+        sb.append("echo '=== Recent Debug Logs ==='\n");
+        sb.append("logs=$(ls -1t /sdcard/Download/morphe-voice-logcat-* '/sdcard/Android/data/")
+                .append(selfPkg).append("/files/Download/'morphe-voice-logcat-* 2>/dev/null | head -n 10)\n");
+        sb.append("if [ -n \"$logs\" ]; then printf '%s\\n' \"$logs\"; else echo '(none found)'; fi\n");
         sb.append("echo '=== Watchdog Log (last 80 lines) ==='\n");
         sb.append("if [ -f \"$LOGFILE\" ]; then tail -n 80 \"$LOGFILE\" 2>/dev/null; else echo '(no watchdog log yet)'; fi\n");
 

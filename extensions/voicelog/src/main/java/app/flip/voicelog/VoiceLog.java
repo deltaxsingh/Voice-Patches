@@ -49,6 +49,7 @@ public class VoiceLog extends ContentProvider {
     private static volatile boolean running;
     private static volatile boolean crashHandlerInstalled;
     private static volatile String currentFileName = "";
+    private static volatile String currentFilePath = "";
     private static volatile OutputStream activeOut;
     private static volatile java.lang.Process activeProcess;
     private static int generation;
@@ -62,15 +63,19 @@ public class VoiceLog extends ContentProvider {
             "MorpheEmergency",
             "MorphePatchSettings",
             "MorpheCallRecord",
+            "MorpheCallRecorder",
             "MorpheMicroG",
             "MorpheCallStyleGuard",
             "GmsGcm",
             "McsService",
             "GmsGcmTrigger",
             "googlevoice",
+            "VoipCallActivity",
             "VoipConnection",
             "CallForeground",
             "CallStyle",
+            "GV:ON_CALL_DISCONNECTED",
+            "ANR in ",
             "BAL_BLOCK",
     };
 
@@ -83,6 +88,10 @@ public class VoiceLog extends ContentProvider {
             "Telecom",
             "PermissionManager",
             "AppOps",
+            "AS.AudioService",
+            "MediaFocusControl",
+            "SensorPrivacyService",
+            "AudioFlinger",
     };
 
     private static final String[] PROTECTED_TOKENS = {
@@ -92,11 +101,26 @@ public class VoiceLog extends ContentProvider {
             "MorpheEmergency",
             "MorphePatchSettings",
             "MorpheCallRecord",
+            "MorpheCallRecorder",
             "MorpheMicroG",
             "MorpheCallStyleGuard",
             "AndroidRuntime",
             "FATAL EXCEPTION",
+            "VoipCall",
+            "VoipConnection",
+            "CallForeground",
             "CallStyle",
+            "birdsong",
+            "WebRtc",
+            "AudioRecord",
+            "AudioTrack",
+            "GV:ON_CALL_DISCONNECTED",
+            "DISCONNECTED",
+            "TIMEOUT",
+            "ANR",
+            "not responding",
+            "SecurityException",
+            "IllegalStateException",
             "BAL_BLOCK",
             "Force stopping",
             "GmsGcm",
@@ -413,7 +437,31 @@ public class VoiceLog extends ContentProvider {
                 || (myAppIdTag != null && line.contains(myAppIdTag));
     }
 
-    private static boolean shouldIncludeLine(String line, String myUidStr, String myAppIdTag) {
+    private static boolean isFromPid(String line, String pidStr) {
+        if (line == null || pidStr == null || pidStr.isEmpty()) return false;
+        int len = line.length();
+        // logcat -v threadtime format: "MM-DD HH:MM:SS.mmm <PID> <TID> ..."
+        // Extract column 3 (PID) without regex or split allocations.
+        int idx = 0;
+        for (int col = 0; col < 2; col++) {
+            while (idx < len && line.charAt(idx) <= ' ') idx++;
+            while (idx < len && line.charAt(idx) > ' ') idx++;
+        }
+        while (idx < len && line.charAt(idx) <= ' ') idx++;
+        int start = idx;
+        while (idx < len && line.charAt(idx) > ' ') idx++;
+        int pidLen = pidStr.length();
+        if (idx - start != pidLen) return false;
+        for (int i = 0; i < pidLen; i++) {
+            if (line.charAt(start + i) != pidStr.charAt(i)) return false;
+        }
+        return true;
+    }
+
+    private static boolean shouldIncludeLine(String line, String myPidStr, String myUidStr, String myAppIdTag) {
+        if (isFromPid(line, myPidStr)) {
+            return true;
+        }
         if (containsAny(line, ALWAYS_INCLUDE_TOKENS)) {
             return true;
         }
@@ -523,7 +571,7 @@ public class VoiceLog extends ContentProvider {
             String cmd = "PIDFILE='/data/local/tmp/morphe_native_watchdog_" + selfPkg + ".pid'\n"
                     + "SCRIPT='/data/local/tmp/morphe_native_watchdog_" + selfPkg + ".sh'\n"
                     + "LOGFILE='/data/local/tmp/morphe_native_watchdog_" + selfPkg + ".log'\n"
-                    + "u0() { l=$(dumpsys -t 3 package \"$1\" 2>/dev/null | grep 'User 0:' | head -n 1); echo \"${l:-unavailable}\"; }\n"
+                    + "u0() { l=$(dumpsys -t 3 package \"$1\" 2>/dev/null | grep 'User 0:.*stopped=' | head -n 1); echo \"${l:-unavailable}\"; }\n"
                     + "if [ -f \"$PIDFILE\" ]; then p=$(cat \"$PIDFILE\" 2>/dev/null); "
                     + "if [ -n \"$p\" ] && kill -0 \"$p\" 2>/dev/null; then st='alive'; else st='dead'; fi; "
                     + "echo \"watchdog_pid=${p:-none} status=$st\"; else echo 'watchdog_pid=none status=not_started'; fi\n"
@@ -572,8 +620,22 @@ public class VoiceLog extends ContentProvider {
                 || line.contains("MorpheVoiceLog")
                 || line.contains("MorpheEmergency")
                 || line.contains("MorpheCallStyleGuard")
+                || line.contains("MorpheCallRecorder")
+                || line.contains("GV:ON_CALL_DISCONNECTED")
+                || line.contains("ANR")
+                || line.contains("not responding")
                 || line.contains("CallStyle")
                 || line.contains("Force stopping");
+    }
+
+    private static final class OpenedOutput {
+        final OutputStream stream;
+        final String displayPath;
+
+        OpenedOutput(OutputStream stream, String displayPath) {
+            this.stream = stream;
+            this.displayPath = displayPath;
+        }
     }
 
     private static void run(Context context, String name, int myGen) {
@@ -581,11 +643,22 @@ public class VoiceLog extends ContentProvider {
         java.lang.Process logcat = null;
         Object shizukuProc = null;
         try {
-            out = open(context, name);
-            if (out == null) return;
-
             java.io.InputStream inputStream = null;
             Object candidate = tryStartShizukuLogcat(context);
+            if (candidate == null) {
+                // Give Shizuku's cold-start sendBinder handshake a brief window before falling back
+                // to own-uid (which avoids creating a duplicate "(1)" log file on immediate upgrade).
+                for (int i = 0; i < 14 && enabled && generation == myGen; i++) {
+                    try {
+                        Thread.sleep(25L);
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                    candidate = tryStartShizukuLogcat(context);
+                    if (candidate != null) break;
+                }
+            }
             if (candidate != null) {
                 inputStream = getShizukuInputStream(candidate);
                 if (inputStream != null) {
@@ -596,6 +669,10 @@ public class VoiceLog extends ContentProvider {
                     destroyShizukuProcess(candidate);
                 }
             }
+            if (generation != myGen || !enabled) {
+                destroyShizukuProcess(shizukuProc);
+                return;
+            }
             if (inputStream == null) {
                 activeCaptureMode = "own-uid";
                 activeOwnUidFallback = true;
@@ -603,6 +680,15 @@ public class VoiceLog extends ContentProvider {
                 logcat = Runtime.getRuntime().exec(LOGCAT_CMD);
                 inputStream = logcat.getInputStream();
             }
+
+            OpenedOutput opened = open(context, name);
+            if (opened == null || opened.stream == null) {
+                if (logcat != null) logcat.destroy();
+                destroyShizukuProcess(shizukuProc);
+                return;
+            }
+            out = opened.stream;
+            currentFilePath = opened.displayPath;
 
             synchronized (LOCK) {
                 if (generation != myGen || !enabled) {
@@ -629,9 +715,11 @@ public class VoiceLog extends ContentProvider {
                 out.write(headerBytes);
                 out.flush();
             }
-            Log.w(TAG, "Debug log capture started (" + activeCaptureMode + "): Downloads/" + name);
+            Log.w(TAG, "Debug log capture started (" + activeCaptureMode + "): " + opened.displayPath);
 
             boolean filterShizuku = shizukuProc != null;
+            int myPid = Process.myPid();
+            String myPidStr = String.valueOf(myPid);
             int myUid = Process.myUid();
             String myUidStr = String.valueOf(myUid);
             int appId = myUid % 100000;
@@ -651,7 +739,7 @@ public class VoiceLog extends ContentProvider {
                         crashBurstUntilMs = now + 2000L;
                     } else if (crashBurstLines > 0 && now <= crashBurstUntilMs && isCrashContinuation(line)) {
                         crashBurstLines--;
-                    } else if (!shouldIncludeLine(line, myUidStr, myAppIdTag)) {
+                    } else if (!shouldIncludeLine(line, myPidStr, myUidStr, myAppIdTag)) {
                         continue;
                     } else if (!containsAny(line, PROTECTED_TOKENS) && containsAny(line, EXCLUDE_TOKENS)) {
                         continue;
@@ -712,10 +800,12 @@ public class VoiceLog extends ContentProvider {
         }
     }
 
-    private static OutputStream open(Context context, String name) throws Exception {
+    private static OpenedOutput open(Context context, String name) throws Exception {
         if (Build.VERSION.SDK_INT < 29) {
             File dir = context.getExternalFilesDir(null);
-            return dir == null ? null : new FileOutputStream(new File(dir, name));
+            if (dir == null) return null;
+            File file = new File(dir, name);
+            return new OpenedOutput(new FileOutputStream(file), file.getAbsolutePath());
         }
         try {
             ContentResolver resolver = context.getContentResolver();
@@ -727,7 +817,7 @@ public class VoiceLog extends ContentProvider {
             if (uri != null) {
                 OutputStream stream = resolver.openOutputStream(uri, "w");
                 if (stream != null) {
-                    return stream;
+                    return new OpenedOutput(stream, "Downloads/" + name);
                 }
             }
             Log.e(TAG, "MediaStore open returned null, trying app external dir");
@@ -743,7 +833,8 @@ public class VoiceLog extends ContentProvider {
             //noinspection ResultOfMethodCallIgnored
             dir.mkdirs();
         }
-        return new FileOutputStream(new File(dir, name));
+        File file = new File(dir, name);
+        return new OpenedOutput(new FileOutputStream(file), file.getAbsolutePath());
     }
 
     /** Called at the start of FirebaseMessagingService's intent handler: logs every push that arrives. */
@@ -799,6 +890,7 @@ public class VoiceLog extends ContentProvider {
         b.putBoolean("enabled", enabled);
         b.putBoolean("running", running);
         b.putString("fileName", currentFileName == null ? "" : currentFileName);
+        b.putString("filePath", currentFilePath == null ? "" : currentFilePath);
         b.putString("captureMode", activeCaptureMode == null ? "own-uid" : activeCaptureMode);
         return b;
     }

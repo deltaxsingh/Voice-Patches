@@ -108,6 +108,7 @@ public class ShizukuBinderProvider extends ContentProvider {
             @Override
             public void onActivityResumed(Activity activity) {
                 if (activity == null) return;
+                if (isVoipCallActivity(activity)) return;
                 PatchSettings.attachSettingsEntryIfNeeded(activity);
                 CallReliabilityManager.onAppForegrounded(activity);
                 if (isExcludedActivity(activity)) return;
@@ -215,12 +216,19 @@ public class ShizukuBinderProvider extends ContentProvider {
                 }
             }
 
+            private boolean isVoipCallActivity(Activity activity) {
+                String name = activity.getClass().getName();
+                return name.startsWith("com.google.android.apps.voice.voip.")
+                        || name.contains("VoipCall")
+                        || name.equals("app.flip.voicedialer.extension.InCallActivity");
+            }
+
             private boolean isExcludedActivity(Activity activity) {
                 String name = activity.getClass().getName();
-                return name.equals("app.flip.emergency.PatchSettingsActivity")
+                return isVoipCallActivity(activity)
+                        || name.equals("app.flip.emergency.PatchSettingsActivity")
                         || name.equals("app.flip.emergency.EmergencyDialActivity")
-                        || name.equals("app.flip.voicedialer.extension.DialActivity")
-                        || name.equals("app.flip.voicedialer.extension.InCallActivity");
+                        || name.equals("app.flip.voicedialer.extension.DialActivity");
             }
 
             private void openAppSettings(Activity activity) {
